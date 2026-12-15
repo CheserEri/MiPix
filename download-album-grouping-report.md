@@ -13,7 +13,7 @@
 2. **不是 MediaStore 阻止归类，而是写入目录决定了相册。** MediaStore 没有“原始相册”这一概念，`BUCKET_ID / BUCKET_DISPLAY_NAME` 由文件父目录推导：写到哪个目录，就归到哪个相册。
 3. **备份端是扁平结构，原始相对路径已经丢失。** NAS 上只保存 `<rootPath>/<相册显示名>/<文件名>`（如 `相机/IMG_0001.jpg`），本地原始的 `DCIM/Camera`、`Pictures/Gallery/owner/生活` 等路径信息没有落盘，因此下载时最多只能拿到“相册显示名”。
 4. **改动可行且不需要新增权限（Android 10+）。** 只要把 `relativePath` 从固定值改为“来源相册名”，MediaStore 会自动建立/复用对应 bucket；MiPix 本地相册页也会自动出现该相册。难点不在技术，而在产品取舍：**相册重名、旧文件迁移、Android 9 及以下不生效**。
-5. **附带发现几处相关缺陷**（与命名问题同链路，建议一起修）：
+5. **附带发现几处相关缺陷**（与命名问题同链路，建议一起修；详见 11.1 / 11.2）：
    - 相册网格多选下载不区分图片/视频，视频也会走 `saveImage`（`Images` 集合），可能失败或产生异常记录；
    - 该路径用 `readFile` 把视频整段读入内存，大视频有 OOM 风险（查看器单张下载已经改为流式落盘）。
    - 设置页展示的“下载目录 `/storage/emulated/0/Download/MiPix`”与实际写入位置不一致，属过期文案。
@@ -355,3 +355,145 @@
 - 未修改任何业务代码；仓库工作区除本报告外无改动。
 - 未连接真机，ROM 对 `bucket_display_name` 的大小写呈现、MIUI 对 `Pictures/Gallery/*` 的分区展示均标注为“需真机确认”。
 - 依赖行为基于 `photo_manager 3.9.0` 源码与 AOSP `MediaProvider`（Android 10/11/13）的校验逻辑核对；不同 ROM 的定制可能带来差异，落地前建议在反馈机型上做一次 adb 验证（查询 `MediaStore` 的 `relative_path` 与 `bucket_display_name`）。
+
+---
+
+## 11. 补充说明（追加，仍为只读分析）
+
+### 11.1 视频整段读入内存：位置、触发条件、后果与流式改造点
+
+#### 11.1.1 精确调用链与代码位置
+
+多选下载的每个选中项都走同一条路径，**没有按 `item.isVideo` 分流**：
+
+1. `PhotoGridScreen._downloadSelected`：`app/lib/screens/photo_grid_screen.dart:636-675`
+   - `636-639`：从 `_remoteItems()` 取选中项（远端相册列表同时包含图片和视频，`_remoteItems` 见 `136-143`；`MediaItem.isVideo` 定义在 `app/lib/models/models.dart:49`）；
+   - `648-650`：`for (final item in selected)` → `final data = await SmbService().readFile(server, item.path);`
+   - `652-656`：把整段 `data` 交给 `PhotoService.saveBytesToGallery(...)`。
+2. `SmbService.readFile`：`app/lib/services/smb_service.dart:1008-1066`
+   - `1015-1019`：默认 `useCache: true`（`1011`），若命中原图缓存，直接 `cachedFile.readAsBytes()` 把整个文件读进内存；
+   - `1034-1036`：文件大小 ≥ `_rangeParallelThresholdBytes`（512 KB，`1006`）时走 `_readFileParallel`；
+   - `1037-1045`：小于 512 KB 时单连接顺序读，`List<int> bytes` 累加后 `Uint8List.fromList`；
+   - `1047-1049`：读完后再把整段字节写入图片缓存（`SmbService` 不区分图片/视频）。
+3. `SmbService._readFileParallel`：`smb_service.dart:1069-1087`
+   - 按 4 路分块（`_rangeChunkParallelism = 4`，`1005`），4 个 `_readRange` 并发；
+   - 每块返回后先全部保留在 `parts`，再 `Uint8List(total)` 分配整份结果并逐块 `setRange` 拷贝。
+4. `SmbService._readRange`：`smb_service.dart:1091-1105`
+   - 每块都用 `final bytes = <int>[]; ... bytes.addAll(chunk);` 累积，最后 `Uint8List.fromList(bytes)` 再复制一次。
+5. `PhotoService.saveBytesToGallery`：`app/lib/services/photo_service.dart:409-420`
+   - 调用 `PhotoManager.editor.saveImage(data, filename: ...)`，把整段字节通过 MethodChannel 传给原生；
+   - 原生 `photo_manager` 的 `saveImage(bytes)` 会构造 `ByteArrayInputStream`、用 `ExifInterface` 解析（MP4 不是 EXIF 支持的格式，很可能在这一步抛异常），然后复制到 MediaStore 输出流。
+
+对照：查看器单张下载已经做了视频流式处理（`photo_viewer_screen.dart:723-750`）——`remoteFileSize` 取大小，`openRemoteVideoRange` 分块读取，`tempFile.openWrite()` 直接落盘，再 `PhotoManager.editor.saveVideo(tempFile, ...)`。**网格多选没有复用这套逻辑。**
+
+#### 11.1.2 触发条件
+
+- **类型条件**：选中项 MIME 为 `video/*`（`MediaItem.isVideo`）。远端相册列表通过 `SmbService.getMediaItems` 返回图片 + 视频，因此多选“全选”或多选视频时必然触发。
+- **大小条件**：没有业务层大小限制。`readFile` 在 **≥ 512 KB** 时自动切到 4 路并行的整段读取；几乎所有视频都远超该阈值。小于 512 KB 的文件也会整段读，只是绝对量小。
+- **缓存条件**：如果该远端路径之前已被缓存（`image_cache_*`），会走 `readAsBytes()`，仍然是整文件进内存，只是少了分块累积的开销。
+- **机型/内存条件**：应用 Manifest 未声明 `android:largeHeap="true"`（`AndroidManifest.xml` 中无该属性），可用 Java/Dart 堆通常为 128–512 MB（随机型、系统版本、是否 32 位进程而变）。是否 OOM 取决于文件大小、同时存活的分块数、GC 时机、以及下载时其他内存占用（缩略图/图片解码等），**不存在一个固定的“超过 X MB 必崩”阈值**。
+- **批量条件**：多选批量下载时逐项串行读取，但上一项的字节要等 `saveBytesToGallery` 返回后才可能释放；若 GC 不及时，后一项会在前一项尚未完全释放时继续申请，风险叠加。
+- **重试条件**：`readFile` 失败会重试最多 3 次（`1026-1063`），每次重试都会重新分配整份缓冲区，内存峰值和耗时都会放大。
+
+#### 11.1.3 内存放大估算与后果
+
+以文件大小 `S` 估算（64 位 Dart VM 上，growable `List<int>` 的每个元素约占 8 字节，且扩容后容量通常大于实际长度）：
+
+- 4 路并行读取阶段：4 个 `List<int>` 同时增长，仅元素存储就约 `4 × (S/4) × 8 = 8S` 字节，按扩容余量可能更高；
+- 每块收尾时 `Uint8List.fromList` 再复制一份，`Future.wait` 返回后 4 个 `Uint8List` 合计约 `S`；
+- `_readFileParallel` 再分配 `Uint8List(S)` 并 `setRange` 拷贝，峰值再增加约 `S`；
+- 之后 `saveBytesToGallery` 通过 MethodChannel 传原生，平台通道和 Kotlin `ByteArray` 通常还会各有一份拷贝。
+
+因此，**峰值内存通常是文件大小的数倍，最坏可接近 10 倍量级**。例如 100 MB 视频，峰值可能达到数百 MB 到 1 GB；在 128–256 MB 堆的机型上很容易触发 OOM，512 MB 堆的机型也可能在 200–300 MB 视频上失败。若命中缓存，虽然避开了 `List<int>` 放大，但 `readAsBytes` + 通道拷贝 + 原生 `ByteArray` 仍是 2–3 份整文件。
+
+实际后果：
+
+1. **进程被系统杀死/崩溃**：Dart VM 分配失败时可能直接 abort 进程（表现为应用闪退），而不是抛一个可恢复的异常；`_downloadSelected` 的 `catch (_)` 未必有机会执行，批量下载会中断且没有断点。
+2. **单项失败**：若在 `saveImage` 阶段失败（例如 MP4 被 `ExifInterface` 拒绝），内层 `catch (_) { fail++; }` 会把它计为失败，用户只看到“成功 N，失败 M”，不知道原因。
+3. **视频被登记成图片**：即使 `saveImage` 没有抛异常，它也是往 `Images` 集合插入，可能生成一条 MIME 为 `video/mp4` 的异常图片记录，缩略图/播放都会异常。
+4. **UI 卡顿甚至 ANR**：`readFile` 的 `addAll`、`Uint8List.fromList`、`setRange` 都在主 isolate 执行；大文件读取期间会长时间占用 UI 线程。
+5. **磁盘占用**：`readFile` 默认把整段视频写入 `image_cache_*`（`cache_service.dart:319-326`），一次下载会在缓存目录留下同尺寸副本，直到配额淘汰；若 `saveImage` 失败，这份缓存还会残留。
+6. **重试放大**：网络抖动触发重试时，整段分配会重复发生，用户感知为长时间卡住后失败。
+
+#### 11.1.4 改成流式写入需要动哪几个函数
+
+最小改动（只修多选下载）：
+
+1. **`_downloadSelected`**（`photo_grid_screen.dart:636-675`）
+   - 在 `for` 循环内按 `item.isVideo` 分流：
+     - 视频：`SmbService().remoteFileSize(server, item.path)` 取大小 → `getTemporaryDirectory()` 建临时文件 → `tempFile.openWrite()` → `await for (chunk in SmbService().openRemoteVideoRange(server, item.path, 0, total)) { sink.add(chunk); }` → `finally sink.close()` → `PhotoManager.editor.saveVideo(tempFile, relativePath: ...)` → 删除临时文件；
+     - 图片：保留现有 `readFile` + `saveBytesToGallery`（图片体积通常可控，若也要防大全景图可另加阈值）。
+   - 这是查看器 `_downloadRemote`（`photo_viewer_screen.dart:723-750`）已经在用的写法，可直接复用。
+2. **`SmbService.remoteFileSize`**（`smb_service.dart:1118-1141`）
+   - 无需改动，直接复用；它用独立连接读 `file.size`，不加载文件内容。
+3. **`SmbService.openRemoteVideoRange`**（`smb_service.dart:1149-1168`）
+   - 无需改动，直接复用；它已经是 `async*` 分块流，`finally` 关闭独立连接。
+4. **`PhotoService`**（`photo_service.dart`）
+   - 建议新增一个与 `saveBytesToGallery` 对称的封装，例如 `saveVideoFileToGallery({required String filePath, String? relativePath})`，内部调用 `PhotoManager.editor.saveVideo`，让下载服务不直接依赖 `PhotoManager`；这不是必须，但便于两个入口共用。
+5. **建议抽公共下载函数**（避免两处重复）
+   - 例如在 `PhotoService` 或新的 `DownloadService` 中提供 `downloadRemoteMediaToGallery({required SmbConfig server, required MediaItem item, required String relativePath})`：
+     - 视频走“`remoteFileSize` + `openRemoteVideoRange` + `IOSink` + `saveVideo` + 删除临时文件”；
+     - 图片走 `readFile` + `saveBytesToGallery`；
+     - 由 `_downloadSelected` 和 `_downloadRemote` 共同调用。
+   - 这样相册名推导、名称清洗、视频/图片分流只维护一份。
+6. **`SmbService.readFile` / `_readFileParallel` / `_readRange`**（`smb_service.dart:1008-1105`）
+   - 本次修复**不需要改**这三个函数；它们仍服务于图片显示等“确实需要整份字节”的场景。
+   - 但应在注释或调用约束中明确：**不要把 `readFile` 用于视频等大文件下载**。若后续要加通用的“下载到文件”能力，可新增 `Future<void> downloadToFile(config, remotePath, File target, {onProgress})`，内部复用 `openRemoteVideoRange`，避免再走 `readFile`。
+7. **缓存策略**
+   - 视频流式下载不应调用 `readFile`，因此也不会写入 `image_cache_*`；如果复用 `readFile` 读取图片，建议显式评估 `useCache` 是否符合预期（当前默认会缓存整份原图）。
+8. **同类风险点（本次不必改，但建议记录）**
+   - 远端“分享”仍用 `SmbService().readFile`（`photo_viewer_screen.dart:702`），分享大视频会有同样的整段内存问题；
+   - 查看器的图片下载仍走 `readFile`（`photo_viewer_screen.dart:752`），超大图片/RAW 也有风险，可按同一思路加阈值或流式落盘。
+
+#### 11.1.5 验证建议
+
+- 用 50 MB、200 MB、500 MB、1 GB 的远端视频分别做“多选下载”，观察是否闪退、`adb logcat` 是否有 `OutOfMemoryError`/`Aborted`、下载完成后临时文件是否清理。
+- 下载期间观察 UI 是否卡顿、缓存目录（`image_cache_*`）是否新增同尺寸文件。
+- 对比查看器单张下载（已流式）与网格多选下载的内存曲线，确认修复后两者一致。
+- 覆盖 Android 10 与 Android 13+ 各一台，确认 `saveVideo` 的 `relativePath` 生效。
+
+---
+
+### 11.2 设置页「下载目录 /storage/emulated/0/Download/MiPix」的文案问题
+
+#### 11.2.1 文案位置
+
+- 文件：`app/lib/screens/settings_screen.dart`
+- 行号：`103-116` 的「存储」分组
+- 具体行：
+  - `110-114`：`_SettingsRow(title: '下载目录', subtitle: '/storage/emulated/0/Download/MiPix', showDivider: false)`
+- 该行没有 `onTap`（`settings_screen.dart:253-264` 的 `_SettingsRow` 定义，`onTap` 为空时不会显示右侧箭头，也不可点击），属于**纯展示文案**，不是可配置项。
+
+#### 11.2.2 实际保存路径
+
+全仓库检索 `Download/MiPix` 只命中这条文案（`settings_screen.dart:112`），**没有任何代码向 `Download/MiPix` 写入文件**。实际写入位置如下：
+
+| 操作 | 代码位置 | 实际 `relativePath` | Android 10+ 物理路径 |
+|---|---|---|---|
+| 查看器，单张图片 | `photo_viewer_screen.dart:757-761` | `Pictures/MiPix` | `/storage/emulated/0/Pictures/MiPix` |
+| 查看器，单个视频 | `photo_viewer_screen.dart:738-741` | `Movies/MiPix` | `/storage/emulated/0/Movies/MiPix` |
+| 网格多选，图片 | `photo_grid_screen.dart:652-656` | `Pictures/MiPix` | `/storage/emulated/0/Pictures/MiPix` |
+| 网格多选，视频 | 同上（未分流） | 仍是 `Pictures/MiPix`，但走 `saveImage` | 若插入成功则在 `Pictures/MiPix`，且媒体类型错误；若失败则无文件 |
+| Android 9 及以下，图片 | `photo_service.dart:409-420` | `relativePath` 被忽略 | 无 `DATA`，插入失败，无文件 |
+| Android 9 及以下，视频 | `photo_viewer_screen.dart:738-741` | `relativePath` 被忽略 | `/storage/emulated/0/Movies/<时间戳>.<扩展名>`（`Movies` 根目录，不在 `Movies/MiPix`） |
+
+补充：
+
+- `photo_manager` 在 Android 10+ 会把 `RELATIVE_PATH` 对应的目录按需创建，因此文件管理器里能看到 `Pictures/MiPix` 或 `Movies/MiPix`。
+- 设置页同一分组的「本地相册根目录 /storage/emulated/0/Pictures」（`settings_screen.dart:106-109`）同样是静态文案，不是真实可配置的根目录；它只是说明本地媒体库位于 `Pictures` 体系下，容易和“下载目录”一起被误解为两个可配置路径。
+
+#### 11.2.3 用户会看到什么误导
+
+1. **按设置页去找文件找不到**：用户打开文件管理器进入 `Download/MiPix`，目录不存在，容易判断为“下载失败/文件丢了”；实际文件在 `Pictures/MiPix` 或 `Movies/MiPix`。
+2. **与相册里看到的 `mipix` 对不上**：系统相册显示的是 `mipix`（`Pictures/MiPix` 的 bucket），设置页却写 `Download/MiPix`，用户无法把“相册里的 mipix”和“设置里的下载目录”关联起来。
+3. **误以为可以配置/清理**：该行不可点击，也没有清理入口；用户可能反复点击或寻找“修改下载目录”的开关，实际不存在。
+4. **清理/备份/迁移时找错位置**：用户按 `Download/MiPix` 去清理空间或迁移文件，既清不到真实文件，也可能误删 `Download` 下的其他内容；应用卸载后 `Pictures/MiPix`、`Movies/MiPix` 属于公共媒体，不会随应用删除，用户更难定位。
+5. **支持与测试口径不一致**：README（`README.md:25`）和技术文档（`app/技术问题与方案.md:1239`）写的是 `Pictures/MiPix` / `Movies/MiPix`，只有设置页写 `Download/MiPix`；按设置页复现/排查会把问题带到错误目录，增加误判。
+6. **“下载目录”语义误导**：Android 的 `Download` 是 `MediaStore.Downloads` 对应的公共下载集合，而当前实现走的是 `Pictures`/`Movies` 图片/视频集合；文案暗示了另一种存储语义。
+
+#### 11.2.4 修正建议（仅文案/产品层面，不改代码）
+
+- 短期：把该行改为实际行为，例如分两行或一行说明“图片：`Pictures/MiPix`；视频：`Movies/MiPix`”，或直接移除这行静态文案，避免误导。
+- 中期：若产品确实想提供“下载目录”设置，应先让写入逻辑读取该配置并做路径/权限校验，再在设置页暴露为可点击项；不要保留“看起来可配、实际写死”的展示。
+- 同步核对「本地相册根目录」这行是否也需要标注为“系统媒体库路径（只读说明）”，避免用户把它当成可配置项。
+
