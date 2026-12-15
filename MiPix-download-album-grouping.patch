@@ -1,0 +1,790 @@
+From f61bdaaaaf05001cf27ed4ed28c2f06f279a7215 Mon Sep 17 00:00:00 2001
+From: CheserEri <CheserEri@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 02:29:11 +0800
+Subject: [PATCH] =?UTF-8?q?feat:=20=E4=B8=8B=E8=BD=BD=E6=8C=89=E6=9D=A5?=
+ =?UTF-8?q?=E6=BA=90=E7=9B=B8=E5=86=8C=E5=BD=92=E7=B1=BB=EF=BC=8C=E8=A7=86?=
+ =?UTF-8?q?=E9=A2=91=E6=94=B9=E4=B8=BA=E6=B5=81=E5=BC=8F=E5=86=99=E5=85=A5?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- 新增 DownloadService：图片写 Pictures/<来源相册名>、视频写 Movies/<来源相册名>，
+  优先复用本机同名相册（按相册显示名匹配）；来源相册名为空或含系统非法字符时
+  回退到 MiPix 默认目录，不阻塞下载
+- 视频统一走 remoteFileSize + openRemoteVideoRange 流式落临时文件后再写相册，
+  不再整份读入内存，修复相册网格多选下载大视频的 OOM/ANR 风险
+- 查看器单张下载与相册网格多选下载复用同一实现；新增与 saveBytesToGallery
+  对称的 PhotoService.saveVideoToGallery
+- Android 9 及以下相对路径被忽略时退回默认目录，并在提示中明确告知，不再静默失败
+- 设置页「下载目录」文案改为实际的 Pictures/<相册名>、Movies/<相册名>
+- 新增 download_album_test.dart：覆盖相册名推导、非法名回退、目标目录选择与批量汇总
+---
+ app/lib/screens/photo_grid_screen.dart   |  48 +--
+ app/lib/screens/photo_viewer_screen.dart |  71 ++---
+ app/lib/screens/settings_screen.dart     |   4 +-
+ app/lib/services/download_service.dart   | 375 +++++++++++++++++++++++
+ app/lib/services/photo_service.dart      |  20 ++
+ app/test/download_album_test.dart        | 144 +++++++++
+ 6 files changed, 588 insertions(+), 74 deletions(-)
+ create mode 100644 app/lib/services/download_service.dart
+ create mode 100644 app/test/download_album_test.dart
+
+diff --git a/app/lib/screens/photo_grid_screen.dart b/app/lib/screens/photo_grid_screen.dart
+index 8bfe828..6d4b280 100644
+--- a/app/lib/screens/photo_grid_screen.dart
++++ b/app/lib/screens/photo_grid_screen.dart
+@@ -12,7 +12,7 @@ import '../providers/smb_provider.dart';
+ import '../providers/transfer_provider.dart';
+ import '../services/smb_service.dart';
+ import '../services/video_thumbnail_service.dart';
+-import '../services/photo_service.dart';
++import '../services/download_service.dart';
+ import '../services/local_storage_service.dart';
+ import '../utils/mipix_theme.dart';
+ import '../widgets/animations.dart';
+@@ -640,38 +640,42 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
+     if (selected.isEmpty) return;
+     messenger.showSnackBar(
+         SnackBar(content: Text('开始下载 ${selected.length} 项…')));
+-    var ok = 0;
+-    var fail = 0;
++
++    DownloadBatchResult? result;
+     try {
+       final servers = await LocalStorageService().getSmbServers();
+       final server = servers.firstWhere((s) => s.id == widget.albumId);
+-      for (final item in selected) {
+-        try {
+-          final data = await SmbService().readFile(server, item.path);
+-          if (data.isEmpty) throw Exception('文件内容为空');
+-          await PhotoService.saveBytesToGallery(
+-            data,
+-            filename: item.name,
+-            relativePath: 'Pictures/MiPix',
+-          );
+-          ok++;
+-        } catch (_) {
+-          fail++;
+-        }
+-      }
++      // 图片按 Pictures/<来源相册名>、视频按 Movies/<来源相册名> 写入；
++      // 视频走流式落盘，不再把整段视频读进内存（大文件会 OOM）。
++      result = await DownloadService.downloadBatch(server, selected);
+     } catch (_) {
+-      fail = selected.length;
++      // 服务器配置缺失 / 连接异常：按整批失败处理。
++      result = null;
+     }
++
+     if (mounted) {
+       setState(() {
+         _multiSelect = false;
+         _selected.clear();
+       });
+     }
+-    messenger.showSnackBar(SnackBar(
+-      content: Text(
+-          fail == 0 ? '已下载 $ok 项到系统相册' : '下载完成：成功 $ok，失败 $fail'),
+-    ));
++    messenger.showSnackBar(SnackBar(content: Text(_downloadMessage(result))));
++  }
++
++  /// 多选下载结果文案：成功时给出实际写入的相册目录，回退与系统限制均明示。
++  String _downloadMessage(DownloadBatchResult? result) {
++    if (result == null) return '下载失败，请检查 SMB 配置';
++    final ok = result.successCount;
++    final fail = result.failedCount;
++    var message = fail == 0
++        ? '已下载 $ok 项到 ${result.succeededAlbums.join('、')}'
++        : '下载完成：成功 $ok，失败 $fail';
++    if (result.hasLegacyPathIgnored) {
++      message += '；当前系统（Android 9 及以下）不支持指定相册目录，部分文件在默认相册';
++    } else if (result.hasFallback) {
++      message += '；部分来源相册名不可用，已回退到默认目录';
++    }
++    return message;
+   }
+ 
+   // ---------------------------------------------------------------------------
+diff --git a/app/lib/screens/photo_viewer_screen.dart b/app/lib/screens/photo_viewer_screen.dart
+index e174d45..281560b 100644
+--- a/app/lib/screens/photo_viewer_screen.dart
++++ b/app/lib/screens/photo_viewer_screen.dart
+@@ -8,7 +8,7 @@ import '../models/models.dart';
+ import '../providers/transfer_provider.dart';
+ import '../providers/smb_provider.dart';
+ import '../services/smb_service.dart';
+-import '../services/photo_service.dart';
++import '../services/download_service.dart';
+ import '../services/local_storage_service.dart';
+ import '../services/remote_video_proxy.dart';
+ import '../utils/mipix_theme.dart';
+@@ -717,61 +717,32 @@ class _BottomActionBar extends ConsumerWidget {
+   }
+ 
+   Future<void> _downloadRemote(BuildContext context) async {
++    final messenger = ScaffoldMessenger.of(context);
+     try {
+       final servers = await LocalStorageService().getSmbServers();
+       final server = servers.firstWhere((s) => s.id == serverId);
+-      if (photo.isVideo) {
+-        // 视频改为流式落盘后写入 MediaStore，避免整段视频先塞进内存。
+-        final total = await SmbService().remoteFileSize(server, photo.path);
+-        if (total <= 0) throw Exception('无法读取文件大小');
+-        final tempDir = await getTemporaryDirectory();
+-        final tempFile = File('${tempDir.path}/${photo.name}');
+-        final sink = tempFile.openWrite();
+-        try {
+-          await for (final chunk in SmbService()
+-              .openRemoteVideoRange(server, photo.path, 0, total)) {
+-            sink.add(chunk);
+-          }
+-        } finally {
+-          await sink.close();
+-        }
+-        await PhotoManager.editor.saveVideo(
+-          tempFile,
+-          relativePath: 'Movies/MiPix',
+-        );
+-        try {
+-          await tempFile.delete();
+-        } catch (_) {}
+-        if (context.mounted) {
+-          ScaffoldMessenger.of(context).showSnackBar(
+-            const SnackBar(content: Text('已保存到系统相册 Movies/MiPix')),
+-          );
+-        }
+-        return;
+-      }
+-      final data = await SmbService().readFile(server, photo.path);
+-      if (data.isEmpty) {
+-        throw Exception('文件内容为空');
+-      }
+-      // 写入系统相册（MediaStore），这样 MIUI 相册也能看到下载的图片。
+-      final saved = await PhotoService.saveBytesToGallery(
+-        data,
+-        filename: photo.name,
+-        relativePath: 'Pictures/MiPix',
+-      );
+-      if (context.mounted) {
+-        ScaffoldMessenger.of(context).showSnackBar(
+-          SnackBar(
+-              content: Text(saved != null ? '已保存到系统相册 Pictures/MiPix' : '保存完成')),
+-        );
++      // 统一走 DownloadService：按来源相册归类，视频流式落盘（不再整段进内存）。
++      final outcome = await DownloadService.downloadOne(server, photo);
++      if (!outcome.success) {
++        throw Exception(outcome.error ?? '写入系统相册失败');
+       }
++      messenger.showSnackBar(SnackBar(content: Text(_downloadMessage(outcome))));
+     } catch (e) {
+-      if (context.mounted) {
+-        ScaffoldMessenger.of(context).showSnackBar(
+-          SnackBar(content: Text('下载失败: $e')),
+-        );
+-      }
++      messenger.showSnackBar(SnackBar(content: Text('下载失败: $e')));
++    }
++  }
++
++  /// 下载结果文案：系统忽略目标目录时必须明确告知，避免用户找不到文件。
++  String _downloadMessage(DownloadOutcome outcome) {
++    if (outcome.legacyPathIgnored) {
++      return '已保存，但当前系统（Android 9 及以下）不支持指定相册目录，'
++          '文件位于系统默认相册';
++    }
++    final buffer = StringBuffer('已保存到系统相册 ${outcome.relativePath}');
++    if (outcome.usedFallback) {
++      buffer.write('（来源相册名不可用，已回退到默认目录）');
+     }
++    return buffer.toString();
+   }
+ 
+   /// 打开照片详情页（对齐小米相册「详情」：整页、返回 + 居中标题 + 标签/值行）。
+diff --git a/app/lib/screens/settings_screen.dart b/app/lib/screens/settings_screen.dart
+index f48c78d..ba4a9bb 100644
+--- a/app/lib/screens/settings_screen.dart
++++ b/app/lib/screens/settings_screen.dart
+@@ -108,8 +108,8 @@ class SettingsScreen extends ConsumerWidget {
+                           subtitle: '/storage/emulated/0/Pictures',
+                         ),
+                         _SettingsRow(
+-                          title: '下载目录',
+-                          subtitle: '/storage/emulated/0/Download/MiPix',
++                          title: '下载位置',
++                          subtitle: '图片 Pictures/<相册名> · 视频 Movies/<相册名>',
+                           showDivider: false,
+                         ),
+                       ],
+diff --git a/app/lib/services/download_service.dart b/app/lib/services/download_service.dart
+new file mode 100644
+index 0000000..0f3bf94
+--- /dev/null
++++ b/app/lib/services/download_service.dart
+@@ -0,0 +1,375 @@
++import 'dart:io';
++
++import 'package:flutter/foundation.dart' show debugPrint;
++import 'package:path_provider/path_provider.dart';
++import 'package:photo_manager/photo_manager.dart';
++
++import '../models/models.dart';
++import 'photo_service.dart';
++import 'smb_service.dart';
++
++/// 单个远端文件下载到本机相册的结果。
++class DownloadOutcome {
++  /// 是否成功写入系统相册。
++  final bool success;
++
++  /// 实际使用的相册名（来源名不可用时为 [DownloadService.fallbackAlbum]）。
++  final String albumName;
++
++  /// 目标相对目录，如 `Pictures/动漫`、`Movies/动漫`。
++  final String relativePath;
++
++  /// 来源相册名为空或含系统不允许的字符，已回退到默认目录。
++  final bool usedFallback;
++
++  /// 系统忽略了 `relativePath`（Android 9 及以下），文件落在默认位置。
++  final bool legacyPathIgnored;
++
++  /// 失败原因（成功时为 null）。
++  final String? error;
++
++  const DownloadOutcome({
++    required this.success,
++    required this.albumName,
++    required this.relativePath,
++    this.usedFallback = false,
++    this.legacyPathIgnored = false,
++    this.error,
++  });
++}
++
++/// 一批文件的下载汇总（相册网格多选下载用）。
++class DownloadBatchResult {
++  final List<DownloadOutcome> outcomes;
++
++  const DownloadBatchResult(this.outcomes);
++
++  int get successCount => outcomes.where((o) => o.success).length;
++  int get failedCount => outcomes.length - successCount;
++
++  /// 成功写入的目录（去重，保持首次出现顺序）。
++  List<String> get succeededAlbums {
++    final seen = <String>{};
++    final result = <String>[];
++    for (final o in outcomes) {
++      if (o.success && seen.add(o.relativePath)) result.add(o.relativePath);
++    }
++    return result;
++  }
++
++  bool get hasFallback => outcomes.any((o) => o.usedFallback);
++
++  bool get hasLegacyPathIgnored =>
++      outcomes.any((o) => o.success && o.legacyPathIgnored);
++}
++
++/// 远端文件下载落盘服务：统一「按来源相册归类 + 视频流式写入」两条链路。
++///
++/// 之前查看器与相册网格各自实现了一份下载逻辑，且都写死到
++/// `Pictures/MiPix`（视频写死 `Movies/MiPix`）；网格那份还把视频整份
++/// 读进内存（大视频直接 OOM）。这里收口为一处：
++///  * 图片：SMB 读取 → `Pictures/<来源相册名>`；
++///  * 视频：`remoteFileSize` + `openRemoteVideoRange` 流式落临时文件 →
++///    `Movies/<来源相册名>`，全程不在内存里缓存整个视频。
++class DownloadService {
++  DownloadService._();
++
++  /// 来源相册名不可用时的回退目录名（沿用原有的默认目录）。
++  static const String fallbackAlbum = 'MiPix';
++
++  /// 图片 / 视频的目标根目录。
++  static const String imageRoot = 'Pictures';
++  static const String videoRoot = 'Movies';
++
++  /// 下载前的目标解析结果：同一批文件只需解析一次，避免每个文件都全量查一次相册。
++  static Future<DownloadTarget> resolveTarget(
++    String sourceAlbumName, {
++    required bool isVideo,
++  }) async {
++    final normalized = normalizeAlbumName(sourceAlbumName);
++    final usedFallback = normalized == null;
++    final name = normalized ?? fallbackAlbum;
++    final root = isVideo ? videoRoot : imageRoot;
++
++    String relativePath = '$root/$name';
++    if (!usedFallback) {
++      try {
++        final existing = await _existingAlbumPath(name, isVideo: isVideo);
++        if (existing != null) relativePath = existing;
++      } catch (e) {
++        // 相册查询失败不影响下载：按默认根目录新建即可。
++        debugPrint('[download] 查询同名相册失败，使用 $root/$name：$e');
++      }
++    }
++    return DownloadTarget(
++      albumName: name,
++      relativePath: relativePath,
++      usedFallback: usedFallback,
++    );
++  }
++
++  /// 下载一批远端文件到本机相册。逐个串行执行，单个失败不影响其余文件。
++  static Future<DownloadBatchResult> downloadBatch(
++    SmbConfig server,
++    List<MediaItem> items,
++  ) async {
++    final targets = <String, DownloadTarget>{};
++    final outcomes = <DownloadOutcome>[];
++    for (final item in items) {
++      final source = albumNameFromRemotePath(item.path);
++      // 同一批里同名相册只解析一次，避免每个文件都全量查一次系统相册。
++      final key = '$source|${item.isVideo}';
++      final target = targets[key] ??=
++          await resolveTarget(source, isVideo: item.isVideo);
++      outcomes.add(await _downloadOne(server, item, target));
++    }
++    return DownloadBatchResult(outcomes);
++  }
++
++  /// 下载单个远端文件到本机相册。
++  static Future<DownloadOutcome> downloadOne(
++    SmbConfig server,
++    MediaItem item,
++  ) async {
++    final target = await resolveTarget(
++      albumNameFromRemotePath(item.path),
++      isVideo: item.isVideo,
++    );
++    return _downloadOne(server, item, target);
++  }
++
++  static Future<DownloadOutcome> _downloadOne(
++    SmbConfig server,
++    MediaItem item,
++    DownloadTarget target,
++  ) async {
++    try {
++      if (item.isVideo) {
++        return await _downloadVideo(server, item, target);
++      }
++      return await _downloadImage(server, item, target);
++    } catch (e) {
++      return DownloadOutcome(
++        success: false,
++        albumName: target.albumName,
++        relativePath: target.relativePath,
++        usedFallback: target.usedFallback,
++        error: e.toString(),
++      );
++    }
++  }
++
++  /// 图片：读取 → 写入 `Pictures/<相册名>`。
++  static Future<DownloadOutcome> _downloadImage(
++    SmbConfig server,
++    MediaItem item,
++    DownloadTarget target,
++  ) async {
++    final data = await SmbService().readFile(server, item.path);
++    if (data.isEmpty) throw Exception('文件内容为空');
++
++    MediaItem? saved;
++    var legacy = false;
++    try {
++      saved = await PhotoService.saveBytesToGallery(
++        data,
++        filename: item.name,
++        relativePath: target.relativePath,
++      );
++    } catch (e) {
++      // Android 9 及以下 MediaStore 不支持 RELATIVE_PATH，带目录的插入可能直接
++      // 失败。此时退回系统默认目录再存一次，并把「未按相册归类」如实告知用户，
++      // 而不是让下载悄无声息地失败。
++      debugPrint('[download] 按相册写入失败，回退默认目录：$e');
++      saved = await PhotoService.saveBytesToGallery(
++        data,
++        filename: item.name,
++      );
++      legacy = true;
++    }
++    if (saved == null) {
++      // 插入成功但解析不出落盘路径（极少见）：按成功处理，不对目录下断言。
++      return DownloadOutcome(
++        success: true,
++        albumName: target.albumName,
++        relativePath: target.relativePath,
++        usedFallback: target.usedFallback,
++        legacyPathIgnored: legacy,
++      );
++    }
++
++    return DownloadOutcome(
++      success: true,
++      albumName: target.albumName,
++      relativePath: target.relativePath,
++      usedFallback: target.usedFallback,
++      legacyPathIgnored: legacy || !_pathMatches(saved.path, target.relativePath),
++    );
++  }
++
++  /// 视频：流式落临时文件 → 写入 `Movies/<相册名>`，避免整段视频进内存。
++  static Future<DownloadOutcome> _downloadVideo(
++    SmbConfig server,
++    MediaItem item,
++    DownloadTarget target,
++  ) async {
++    final smb = SmbService();
++    final total = await smb.remoteFileSize(server, item.path);
++    if (total <= 0) throw Exception('无法读取文件大小');
++
++    final tempRoot = await getTemporaryDirectory();
++    final tempDir = Directory('${tempRoot.path}/mipix_download');
++    if (!await tempDir.exists()) {
++      await tempDir.create(recursive: true);
++    }
++    // 保留原文件名写入临时目录：MediaStore 用文件名作为 DISPLAY_NAME。
++    final tempFile = File('${tempDir.path}/${item.name.replaceAll('/', '_')}');
++    IOSink? sink;
++    try {
++      sink = tempFile.openWrite();
++      await for (final chunk in smb.openRemoteVideoRange(
++        server,
++        item.path,
++        0,
++        total,
++      )) {
++        sink.add(chunk);
++      }
++      await sink.flush();
++      await sink.close();
++      sink = null;
++
++      MediaItem? saved;
++      var legacy = false;
++      try {
++        saved = await PhotoService.saveVideoToGallery(
++          file: tempFile,
++          relativePath: target.relativePath,
++        );
++      } catch (e) {
++        debugPrint('[download] 视频按相册写入失败，回退默认目录：$e');
++        saved = await PhotoService.saveVideoToGallery(file: tempFile);
++        legacy = true;
++      }
++      if (saved == null) {
++        return DownloadOutcome(
++          success: true,
++          albumName: target.albumName,
++          relativePath: target.relativePath,
++          usedFallback: target.usedFallback,
++          legacyPathIgnored: legacy,
++        );
++      }
++
++      return DownloadOutcome(
++        success: true,
++        albumName: target.albumName,
++        relativePath: target.relativePath,
++        usedFallback: target.usedFallback,
++        legacyPathIgnored:
++            legacy || !_pathMatches(saved.path, target.relativePath),
++      );
++    } finally {
++      try {
++        await sink?.close();
++      } catch (_) {
++        // 关闭失败不影响后续清理。
++      }
++      try {
++        if (await tempFile.exists()) await tempFile.delete();
++      } catch (_) {
++        // 临时文件清理失败不改变下载结果。
++      }
++    }
++  }
++
++  /// 由远端相对路径推导来源相册名：取父目录最后一段。
++  ///
++  /// SMB 侧按「相册名/文件名」扁平存放（见 [PhotoService.albumNameOf]），
++  /// 因此 `动漫/xxx.jpg` → `动漫`；根目录下的文件返回空串（调用方回退默认目录）。
++  static String albumNameFromRemotePath(String remotePath) {
++    final normalized = remotePath.replaceAll('\\', '/');
++    final segments =
++        normalized.split('/').where((s) => s.isNotEmpty).toList();
++    if (segments.length < 2) return '';
++    return segments[segments.length - 2];
++  }
++
++  /// 校验来源相册名是否可作为 MediaStore 的目录名。
++  ///
++  /// 返回 null 表示不可用（调用方回退到 [fallbackAlbum]）。不做「改写后写入」，
++  /// 因为静默改名会让用户在本机找不到与来源同名的相册。
++  static String? normalizeAlbumName(String? raw) {
++    final name = raw?.trim() ?? '';
++    if (name.isEmpty) return null;
++    if (name == '.' || name == '..') return null;
++    if (name.length > 100) return null;
++    if (name.endsWith('.') || name.endsWith(' ')) return null;
++    // `/` 会改变目录层级；其余为 Windows/SMB 侧常见非法字符，MediaStore 同样拒绝。
++    if (RegExp(r'[\\/:*?"<>|]').hasMatch(name)) return null;
++    // 控制字符（含换行、制表符）。
++    for (final code in name.codeUnits) {
++      if (code < 0x20 || code == 0x7F) return null;
++    }
++    return name;
++  }
++
++  /// 系统是否接受并应用了 `relativePath`：用写入后的绝对路径反查。
++  ///
++  /// Android 9 及以下 `RELATIVE_PATH` 会被忽略（图片可能落到 DCIM，
++  /// 视频落到 Movies 根目录），此时路径不含目标目录，需要提示用户。
++  static bool _pathMatches(String savedPath, String relativePath) {
++    if (savedPath.isEmpty) return true; // 路径未知时不误报
++    final path = savedPath.replaceAll('\\', '/').toLowerCase();
++    final target = relativePath.replaceAll('\\', '/').toLowerCase();
++    return path.contains('/$target/');
++  }
++
++  /// 查找本机已有的同名相册目录并复用，避免每次下载都新建同名相册。
++  ///
++  /// 只在与媒体类型匹配的根目录下复用（图片：Pictures/DCIM，视频：Movies/DCIM），
++  /// 避免把图片写进 Movies 之类的错误目录。
++  static Future<String?> _existingAlbumPath(
++    String name, {
++    required bool isVideo,
++  }) async {
++    final paths = await PhotoManager.getAssetPathList(
++      type: isVideo ? RequestType.video : RequestType.image,
++      hasAll: false,
++    );
++    for (final path in paths) {
++      // 与相册列表保持一致：SMB 侧存的是显示名（`相机` / `截屏录屏`），
++      // 本机桶名可能是 `Camera` / `Screenshots`，需要按同一套本地化规则比较。
++      if (PhotoService.displayNameOf(path.name.trim()) != name) continue;
++      final assets = await path.getAssetListRange(start: 0, end: 1);
++      if (assets.isEmpty) continue;
++      final relative = assets.first.relativePath;
++      if (relative == null || relative.isEmpty) continue;
++      final trimmed = relative.replaceAll(RegExp(r'/+$'), '');
++      if (!_isAllowedRoot(trimmed, isVideo: isVideo)) continue;
++      return trimmed;
++    }
++    return null;
++  }
++
++  static bool _isAllowedRoot(String relativePath, {required bool isVideo}) {
++    final lower = relativePath.toLowerCase();
++    if (lower.startsWith('dcim/')) return true;
++    return isVideo
++        ? lower.startsWith('movies/')
++        : lower.startsWith('pictures/');
++  }
++}
++
++/// 解析好的下载目标目录。
++class DownloadTarget {
++  final String albumName;
++  final String relativePath;
++  final bool usedFallback;
++
++  const DownloadTarget({
++    required this.albumName,
++    required this.relativePath,
++    required this.usedFallback,
++  });
++}
+diff --git a/app/lib/services/photo_service.dart b/app/lib/services/photo_service.dart
+index 5f07518..03a9ba1 100644
+--- a/app/lib/services/photo_service.dart
++++ b/app/lib/services/photo_service.dart
+@@ -419,6 +419,20 @@ class PhotoService {
+     return _toMediaItem(asset);
+   }
+ 
++  /// 把磁盘上的视频写入系统相册（写入 MediaStore），与 [saveBytesToGallery] 对称。
++  ///
++  /// [relativePath] 形如 `Movies/MiPix`；不传则使用系统默认目录。
++  static Future<MediaItem?> saveVideoToGallery({
++    required File file,
++    String? relativePath,
++  }) async {
++    final asset = await PhotoManager.editor.saveVideo(
++      file,
++      relativePath: relativePath,
++    );
++    return _toMediaItem(asset);
++  }
++
+   /// 组装「系统相册」区：全部照片 / 相机 / 视频 / 截屏录屏。
+   static Future<List<Album>> _buildSystemAlbums(
+     Album? cameraAlbum,
+@@ -683,6 +697,12 @@ class PhotoService {
+     return entries.map((e) => e.album).toList();
+   }
+ 
++  /// 相册目录名 → 相册显示名（与相册列表一致）。
++  ///
++  /// 备份到 SMB 时用的是显示名（如 `Camera` → `相机`），下载回来按名称匹配
++  /// 本机相册时也必须用同一套规则，否则会把 `相机` 当成新相册另建目录。
++  static String displayNameOf(String raw) => _displayName(raw);
++
+   /// 相册名本地化，与 MIUI 相册显示一致。
+   static String _displayName(String raw) {
+     switch (raw.toLowerCase()) {
+diff --git a/app/test/download_album_test.dart b/app/test/download_album_test.dart
+new file mode 100644
+index 0000000..73a98b8
+--- /dev/null
++++ b/app/test/download_album_test.dart
+@@ -0,0 +1,144 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:mipix_app/services/download_service.dart';
++import 'package:mipix_app/services/photo_service.dart';
++
++/// 下载按来源相册归类的纯逻辑单测：
++/// 相册名推导、非法名回退、目标目录选择与批量结果汇总。
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++
++  group('albumNameFromRemotePath', () {
++    test('取父目录最后一段作为来源相册名', () {
++      expect(DownloadService.albumNameFromRemotePath('动漫/cat.jpg'), '动漫');
++      expect(
++        DownloadService.albumNameFromRemotePath('Pictures/Gallery/owner/生活/a.jpg'),
++        '生活',
++      );
++    });
++
++    test('根目录文件没有来源相册', () {
++      expect(DownloadService.albumNameFromRemotePath('a.jpg'), '');
++      expect(DownloadService.albumNameFromRemotePath(''), '');
++    });
++
++    test('兼容反斜杠与多余斜杠', () {
++      expect(DownloadService.albumNameFromRemotePath(r'动漫\cat.jpg'), '动漫');
++      expect(DownloadService.albumNameFromRemotePath('/动漫//cat.jpg'), '动漫');
++    });
++  });
++
++  group('normalizeAlbumName', () {
++    test('合法名称（含中文与空格）原样返回', () {
++      expect(DownloadService.normalizeAlbumName('动漫'), '动漫');
++      expect(DownloadService.normalizeAlbumName(' 旅行 2024 '), '旅行 2024');
++    });
++
++    test('空名称回退', () {
++      expect(DownloadService.normalizeAlbumName(null), isNull);
++      expect(DownloadService.normalizeAlbumName(''), isNull);
++      expect(DownloadService.normalizeAlbumName('   '), isNull);
++      expect(DownloadService.normalizeAlbumName('.'), isNull);
++      expect(DownloadService.normalizeAlbumName('..'), isNull);
++    });
++
++    test('含系统不允许字符时回退', () {
++      for (final bad in ['a/b', r'a\b', 'a:b', 'a*b', 'a?b', 'a"b', 'a<b', 'a>b', 'a|b']) {
++        expect(DownloadService.normalizeAlbumName(bad), isNull, reason: bad);
++      }
++      expect(DownloadService.normalizeAlbumName('a\nb'), isNull);
++      expect(DownloadService.normalizeAlbumName('a\tb'), isNull);
++    });
++
++    test('首尾为点、超长时回退；首尾空格会被裁掉', () {
++      expect(DownloadService.normalizeAlbumName('abc.'), isNull);
++      expect(DownloadService.normalizeAlbumName('abc '), 'abc');
++      expect(DownloadService.normalizeAlbumName('a' * 101), isNull);
++      expect(DownloadService.normalizeAlbumName('a' * 100), isNotNull);
++    });
++  });
++
++  group('resolveTarget', () {
++    test('相册名本地化规则与相册列表一致（SMB 存显示名）', () {
++      expect(PhotoService.displayNameOf('Camera'), '相机');
++      expect(PhotoService.displayNameOf('Screenshots'), '截屏录屏');
++      expect(PhotoService.displayNameOf('动漫'), '动漫');
++    });
++    test('图片写入 Pictures/<相册名>', () async {
++      final target = await DownloadService.resolveTarget('动漫', isVideo: false);
++      expect(target.relativePath, 'Pictures/动漫');
++      expect(target.albumName, '动漫');
++      expect(target.usedFallback, isFalse);
++    });
++
++    test('视频写入 Movies/<相册名>', () async {
++      final target = await DownloadService.resolveTarget('动漫', isVideo: true);
++      expect(target.relativePath, 'Movies/动漫');
++      expect(target.albumName, '动漫');
++      expect(target.usedFallback, isFalse);
++    });
++
++    test('来源相册名为空或非法时回退到 MiPix 默认目录', () async {
++      final empty = await DownloadService.resolveTarget('', isVideo: false);
++      expect(empty.relativePath, 'Pictures/MiPix');
++      expect(empty.usedFallback, isTrue);
++
++      final invalid = await DownloadService.resolveTarget('a/b', isVideo: true);
++      expect(invalid.relativePath, 'Movies/MiPix');
++      expect(invalid.usedFallback, isTrue);
++    });
++  });
++
++  group('DownloadBatchResult', () {
++    test('汇总成功数、失败数与实际目录', () {
++      const result = DownloadBatchResult([
++        DownloadOutcome(
++          success: true,
++          albumName: '动漫',
++          relativePath: 'Pictures/动漫',
++        ),
++        DownloadOutcome(
++          success: true,
++          albumName: '动漫',
++          relativePath: 'Pictures/动漫',
++        ),
++        DownloadOutcome(
++          success: true,
++          albumName: '动漫',
++          relativePath: 'Movies/动漫',
++        ),
++        DownloadOutcome(
++          success: false,
++          albumName: '动漫',
++          relativePath: 'Pictures/动漫',
++          error: 'boom',
++        ),
++      ]);
++
++      expect(result.successCount, 3);
++      expect(result.failedCount, 1);
++      expect(result.succeededAlbums, ['Pictures/动漫', 'Movies/动漫']);
++      expect(result.hasFallback, isFalse);
++      expect(result.hasLegacyPathIgnored, isFalse);
++    });
++
++    test('识别回退与系统忽略目录的情况', () {
++      const result = DownloadBatchResult([
++        DownloadOutcome(
++          success: true,
++          albumName: 'MiPix',
++          relativePath: 'Pictures/MiPix',
++          usedFallback: true,
++        ),
++        DownloadOutcome(
++          success: true,
++          albumName: '动漫',
++          relativePath: 'Movies/动漫',
++          legacyPathIgnored: true,
++        ),
++      ]);
++
++      expect(result.hasFallback, isTrue);
++      expect(result.hasLegacyPathIgnored, isTrue);
++    });
++  });
++}
+-- 
+2.47.3
+

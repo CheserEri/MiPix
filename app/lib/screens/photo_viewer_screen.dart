@@ -8,7 +8,7 @@ import '../models/models.dart';
 import '../providers/transfer_provider.dart';
 import '../providers/smb_provider.dart';
 import '../services/smb_service.dart';
-import '../services/photo_service.dart';
+import '../services/download_service.dart';
 import '../services/local_storage_service.dart';
 import '../services/remote_video_proxy.dart';
 import '../utils/mipix_theme.dart';
@@ -717,61 +717,32 @@ class _BottomActionBar extends ConsumerWidget {
   }
 
   Future<void> _downloadRemote(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
     try {
       final servers = await LocalStorageService().getSmbServers();
       final server = servers.firstWhere((s) => s.id == serverId);
-      if (photo.isVideo) {
-        // 视频改为流式落盘后写入 MediaStore，避免整段视频先塞进内存。
-        final total = await SmbService().remoteFileSize(server, photo.path);
-        if (total <= 0) throw Exception('无法读取文件大小');
-        final tempDir = await getTemporaryDirectory();
-        final tempFile = File('${tempDir.path}/${photo.name}');
-        final sink = tempFile.openWrite();
-        try {
-          await for (final chunk in SmbService()
-              .openRemoteVideoRange(server, photo.path, 0, total)) {
-            sink.add(chunk);
-          }
-        } finally {
-          await sink.close();
-        }
-        await PhotoManager.editor.saveVideo(
-          tempFile,
-          relativePath: 'Movies/MiPix',
-        );
-        try {
-          await tempFile.delete();
-        } catch (_) {}
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('已保存到系统相册 Movies/MiPix')),
-          );
-        }
-        return;
+      // 统一走 DownloadService：按来源相册归类，视频流式落盘（不再整段进内存）。
+      final outcome = await DownloadService.downloadOne(server, photo);
+      if (!outcome.success) {
+        throw Exception(outcome.error ?? '写入系统相册失败');
       }
-      final data = await SmbService().readFile(server, photo.path);
-      if (data.isEmpty) {
-        throw Exception('文件内容为空');
-      }
-      // 写入系统相册（MediaStore），这样 MIUI 相册也能看到下载的图片。
-      final saved = await PhotoService.saveBytesToGallery(
-        data,
-        filename: photo.name,
-        relativePath: 'Pictures/MiPix',
-      );
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-              content: Text(saved != null ? '已保存到系统相册 Pictures/MiPix' : '保存完成')),
-        );
-      }
+      messenger.showSnackBar(SnackBar(content: Text(_downloadMessage(outcome))));
     } catch (e) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('下载失败: $e')),
-        );
-      }
+      messenger.showSnackBar(SnackBar(content: Text('下载失败: $e')));
     }
+  }
+
+  /// 下载结果文案：系统忽略目标目录时必须明确告知，避免用户找不到文件。
+  String _downloadMessage(DownloadOutcome outcome) {
+    if (outcome.legacyPathIgnored) {
+      return '已保存，但当前系统（Android 9 及以下）不支持指定相册目录，'
+          '文件位于系统默认相册';
+    }
+    final buffer = StringBuffer('已保存到系统相册 ${outcome.relativePath}');
+    if (outcome.usedFallback) {
+      buffer.write('（来源相册名不可用，已回退到默认目录）');
+    }
+    return buffer.toString();
   }
 
   /// 打开照片详情页（对齐小米相册「详情」：整页、返回 + 居中标题 + 标签/值行）。
