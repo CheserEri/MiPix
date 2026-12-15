@@ -108,8 +108,8 @@ class SettingsScreen extends ConsumerWidget {
                           subtitle: '/storage/emulated/0/Pictures',
                         ),
                         _SettingsRow(
-                          title: '下载目录',
-                          subtitle: '/storage/emulated/0/Download/MiPix',
+                          title: '下载位置',
+                          subtitle: '图片 Pictures/<相册名> · 视频 Movies/<相册名>',
                           showDivider: false,
                         ),
                       ],

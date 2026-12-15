@@ -419,6 +419,20 @@ class PhotoService {
     return _toMediaItem(asset);
   }
 
+  /// 把磁盘上的视频写入系统相册（写入 MediaStore），与 [saveBytesToGallery] 对称。
+  ///
+  /// [relativePath] 形如 `Movies/MiPix`；不传则使用系统默认目录。
+  static Future<MediaItem?> saveVideoToGallery({
+    required File file,
+    String? relativePath,
+  }) async {
+    final asset = await PhotoManager.editor.saveVideo(
+      file,
+      relativePath: relativePath,
+    );
+    return _toMediaItem(asset);
+  }
+
   /// 组装「系统相册」区：全部照片 / 相机 / 视频 / 截屏录屏。
   static Future<List<Album>> _buildSystemAlbums(
     Album? cameraAlbum,
@@ -682,6 +696,12 @@ class PhotoService {
     });
     return entries.map((e) => e.album).toList();
   }
+
+  /// 相册目录名 → 相册显示名（与相册列表一致）。
+  ///
+  /// 备份到 SMB 时用的是显示名（如 `Camera` → `相机`），下载回来按名称匹配
+  /// 本机相册时也必须用同一套规则，否则会把 `相机` 当成新相册另建目录。
+  static String displayNameOf(String raw) => _displayName(raw);
 
   /// 相册名本地化，与 MIUI 相册显示一致。
   static String _displayName(String raw) {

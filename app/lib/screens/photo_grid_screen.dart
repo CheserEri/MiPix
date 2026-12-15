@@ -12,7 +12,7 @@ import '../providers/smb_provider.dart';
 import '../providers/transfer_provider.dart';
 import '../services/smb_service.dart';
 import '../services/video_thumbnail_service.dart';
-import '../services/photo_service.dart';
+import '../services/download_service.dart';
 import '../services/local_storage_service.dart';
 import '../utils/mipix_theme.dart';
 import '../widgets/animations.dart';
@@ -640,38 +640,42 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
     if (selected.isEmpty) return;
     messenger.showSnackBar(
         SnackBar(content: Text('开始下载 ${selected.length} 项…')));
-    var ok = 0;
-    var fail = 0;
+
+    DownloadBatchResult? result;
     try {
       final servers = await LocalStorageService().getSmbServers();
       final server = servers.firstWhere((s) => s.id == widget.albumId);
-      for (final item in selected) {
-        try {
-          final data = await SmbService().readFile(server, item.path);
-          if (data.isEmpty) throw Exception('文件内容为空');
-          await PhotoService.saveBytesToGallery(
-            data,
-            filename: item.name,
-            relativePath: 'Pictures/MiPix',
-          );
-          ok++;
-        } catch (_) {
-          fail++;
-        }
-      }
+      // 图片按 Pictures/<来源相册名>、视频按 Movies/<来源相册名> 写入；
+      // 视频走流式落盘，不再把整段视频读进内存（大文件会 OOM）。
+      result = await DownloadService.downloadBatch(server, selected);
     } catch (_) {
-      fail = selected.length;
+      // 服务器配置缺失 / 连接异常：按整批失败处理。
+      result = null;
     }
+
     if (mounted) {
       setState(() {
         _multiSelect = false;
         _selected.clear();
       });
     }
-    messenger.showSnackBar(SnackBar(
-      content: Text(
-          fail == 0 ? '已下载 $ok 项到系统相册' : '下载完成：成功 $ok，失败 $fail'),
-    ));
+    messenger.showSnackBar(SnackBar(content: Text(_downloadMessage(result))));
+  }
+
+  /// 多选下载结果文案：成功时给出实际写入的相册目录，回退与系统限制均明示。
+  String _downloadMessage(DownloadBatchResult? result) {
+    if (result == null) return '下载失败，请检查 SMB 配置';
+    final ok = result.successCount;
+    final fail = result.failedCount;
+    var message = fail == 0
+        ? '已下载 $ok 项到 ${result.succeededAlbums.join('、')}'
+        : '下载完成：成功 $ok，失败 $fail';
+    if (result.hasLegacyPathIgnored) {
+      message += '；当前系统（Android 9 及以下）不支持指定相册目录，部分文件在默认相册';
+    } else if (result.hasFallback) {
+      message += '；部分来源相册名不可用，已回退到默认目录';
+    }
+    return message;
   }
 
   // ---------------------------------------------------------------------------
