@@ -1,0 +1,9 @@
+{
+  "name": "MiPix 新版 UI 预览",
+  "short_name": "MiPix 预览",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#F4F4F5",
+  "theme_color": "#3482FF",
+  "description": "MiPix 米影相册新版液态玻璃 UI 设计预览"
+}

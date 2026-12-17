@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../design_preview/gallery_preview_screen.dart';
 import '../providers/album_provider.dart';
 import '../providers/photo_provider.dart';
 import '../providers/smb_provider.dart';
@@ -175,6 +176,12 @@ class _MainScreenState extends ConsumerState<MainScreen>
               PageSlideTransition(child: const SettingsScreen()),
             );
             break;
+          case 'ui_preview':
+            Navigator.push(
+              context,
+              PageSlideTransition(child: const GalleryPreviewScreen()),
+            );
+            break;
         }
       },
       itemBuilder: (_) => const [
@@ -182,6 +189,7 @@ class _MainScreenState extends ConsumerState<MainScreen>
         PopupMenuItem(value: 'photos', child: Text('刷新照片')),
         PopupMenuItem(value: 'albums', child: Text('刷新相册')),
         PopupMenuItem(value: 'refresh_smb', child: Text('刷新 SMB')),
+        PopupMenuItem(value: 'ui_preview', child: Text('新版 UI 预览')),
       ],
     );
   }
