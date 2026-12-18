@@ -9,11 +9,12 @@ import 'preview_theme.dart';
 /// 移植，折射 / 色散 / 高光数学与原 AGSL 着色器一致，参数含义相同：
 /// `lens(折射高度, 折射强度, depthEffect: 厚玻璃感, chromaticAberration: 棱镜色散)`。
 abstract final class GalleryGlass {
-  /// 悬浮玻璃条（底部导航、工具栏、搜索按钮）：轻度模糊 + 明显的边缘折射与色散。
+  /// 悬浮玻璃条（底部导航、工具栏、搜索按钮）：强磨砂白底 + 克制的边缘折射，
+  /// 类似第三方播放器的底部玻璃胶囊，避免透出下方内容干扰文字。
   static void floatingBar(BackdropEffectScope scope) {
     scope
-      ..blur(10)
-      ..lens(10, 16, chromaticAberration: true);
+      ..blur(28)
+      ..lens(6, 8);
   }
 
   /// 弹层玻璃（菜单、弹层）：雾面更厚，折射收敛，保证文字可读。
@@ -47,12 +48,20 @@ class GalleryGlassCapsule extends StatelessWidget {
       backdrop: backdrop,
       shape: () => const Capsule(),
       effects: GalleryGlass.floatingBar,
+      highlight: _capsuleHighlight,
       onDrawSurface: (Canvas canvas, Size size) =>
           canvas.drawRect(Offset.zero & size, Paint()..color = tint),
       child: SizedBox(width: width, height: height, child: child),
     );
   }
 }
+
+Highlight _capsuleHighlight() => Highlight(
+      width: 0.9,
+      blurRadius: 0.4,
+      alpha: 0.9,
+      style: HighlightStyle.plain,
+    );
 
 /// 大圆角液态玻璃面板（弹出菜单、浮层）。
 class GalleryGlassPanel extends StatelessWidget {
