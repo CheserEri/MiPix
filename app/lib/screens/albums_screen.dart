@@ -1,18 +1,21 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../design_preview/preview_theme.dart';
+import '../models/models.dart';
 import '../providers/album_provider.dart';
-import '../providers/app_provider.dart';
-import '../models/models.dart';import '../providers/photo_provider.dart';
+import '../providers/photo_provider.dart';
 import '../providers/smb_provider.dart';
-import '../widgets/glass_container.dart';
-import '../widgets/animations.dart';
-import '../widgets/smb_server_switcher.dart';
-import 'photo_grid_screen.dart';
+import '../providers/transfer_provider.dart';
 import '../services/photo_service.dart';
-import '../utils/mipix_theme.dart';
+import '../widgets/animations.dart';
+import '../widgets/gallery_server_picker.dart';
 import '../widgets/smb_image_widget.dart';
 import '../widgets/thumb_image.dart';
+import 'photo_grid_screen.dart';
+import 'settings_screen.dart';
 
+/// 「相册」标签页（新版液态玻璃 UI）：系统相册 / 我的相册 / 更多相册 / SMB 相册。
 class AlbumsScreen extends ConsumerStatefulWidget {
   const AlbumsScreen({super.key});
 
@@ -22,202 +25,385 @@ class AlbumsScreen extends ConsumerStatefulWidget {
 
 class _AlbumsScreenState extends ConsumerState<AlbumsScreen>
     with AutomaticKeepAliveClientMixin {
-  /// 标签页切换时不销毁本页，避免每次回到「相册」重新加载相册列表。
+  bool _refreshingSmb = false;
+
   @override
   bool get wantKeepAlive => true;
 
   @override
   void initState() {
     super.initState();
-    // 进入页面时请求权限并加载相册。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) ref.read(localLibraryProvider.notifier).load();
     });
   }
 
+  Future<void> _refreshSmb() async {
+    if (_refreshingSmb) return;
+    setState(() => _refreshingSmb = true);
+    try {
+      final servers = ref.read(smbServersProvider).valueOrNull ?? const [];
+      await rescanSmbAlbums(servers);
+      if (!mounted) return;
+      ref.invalidate(allSmbAlbumsProvider);
+    } finally {
+      if (mounted) setState(() => _refreshingSmb = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    super.build(context); // AutomaticKeepAliveClientMixin 要求先调用
-    // 系统媒体库变化（如新增截图）时自动刷新相册列表（封面 / 张数）。
+    super.build(context);
     ref.listen(mediaChangeTickProvider, (_, __) {
       ref.read(localLibraryProvider.notifier).load();
     });
-    final palette = MiPixPalette.of(context);
+
     final localLibrary = ref.watch(localLibraryProvider);
-    // 当前生效的服务器：默认服务器已被删除/未设置时回退到第一台。
-    final activeId = ref.watch(defaultServerProvider);
     final smbServers =
         ref.watch(smbServersProvider).valueOrNull ?? const <SmbConfig>[];
-    final activeServerId = smbServers.isEmpty
-        ? ''
-        : (smbServers.any((s) => s.id == activeId)
-            ? activeId!
-            : smbServers.first.id);
+    final activeServerId = ref.watch(effectiveServerIdProvider);
+    final activeId = activeServerId ??
+        (smbServers.isEmpty ? '' : smbServers.first.id);
+    final activeServer = smbServers.isEmpty
+        ? null
+        : smbServers.firstWhere(
+            (s) => s.id == activeId,
+            orElse: () => smbServers.first,
+          );
 
-    return Scaffold(
-      backgroundColor: palette.background,
-      body: CustomScrollView(
-        slivers: [
-          const SliverToBoxAdapter(child: SizedBox(height: 8)),
-          localLibrary.when(
-            loading: () => SliverFillRemaining(
-              child: Center(
-                  child: CircularProgressIndicator(color: palette.accent)),
-            ),
-            error: (err, _) => SliverFillRemaining(
-              child: Center(
-                child: Text('加载失败: $err',
-                    style: TextStyle(color: palette.textSecondary)),
-              ),
-            ),
-            data: (library) {
-              if (!library.canRead) {
-                return SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: EmptyStateWidget(
-                    icon: Icons.lock_outline,
-                    title: '需要相册访问权限',
-                    subtitle: library.access == LocalAccess.restricted
-                        ? '系统限制了本应用读取相册，请在系统设置中为 米影相册 开启"存储/照片"权限。'
-                        : '米影相册 需要相册权限才能显示本地相册，请前往系统设置为 米影相册 开启权限。',
-                    action: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        FilledButton(
-                          onPressed: () => PhotoService.openSettings(),
-                          child: const Text('打开设置'),
-                        ),
-                        const SizedBox(width: 12),
-                        OutlinedButton(
-                          onPressed: () =>
-                              ref.read(localLibraryProvider.notifier).load(),
-                          child: const Text('重新检测'),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              }
+    final topInset = MediaQuery.of(context).padding.top + 60;
+    final bottomInset = 150 + MediaQuery.of(context).padding.bottom;
 
-              if (library.blank) {
-                return SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: EmptyStateWidget(
-                    icon: Icons.visibility_off_outlined,
-                    title: '读不到任何照片',
-                    subtitle: '已获得权限但仍读不到照片。MIUI 可能授予了"空白权限"，'
-                        '请在系统设置中先关闭再重新开启 米影相册 的存储/照片权限，然后重试。',
-                    action: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        FilledButton(
-                          onPressed: () => PhotoService.openSettings(),
-                          child: const Text('打开设置'),
-                        ),
-                        const SizedBox(width: 12),
-                        OutlinedButton(
-                          onPressed: () =>
-                              ref.read(localLibraryProvider.notifier).load(),
-                          child: const Text('重新检测'),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              }
-
-              if (library.view.isEmpty) {
-                return SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.all(48),
-                    child: EmptyStateWidget(
-                      icon: Icons.photo_library_outlined,
-                      title: '暂无本地相册',
-                      subtitle: '设备上还没有可显示的图片或视频',
-                    ),
-                  ),
-                );
-              }
-
-              return SliverMainAxisGroup(
-                slivers: [
-                  ..._localSections(library.view),
-                ],
-              );
-            },
-          ),
-          const SliverToBoxAdapter(child: SizedBox(height: 24)),
-          SliverToBoxAdapter(
-            child: Divider(
-              height: 1,
-              thickness: 1,
-              color: palette.divider,
-            ),
-          ),
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 14, 8, 4),
-              child: Row(
-                children: [
-                  Text(
-                    'SMB 相册',
-                    style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w500,
-                      color: palette.textSecondary,
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  const SmbServerSwitcher(),
-                  const Spacer(),
-                  TextButton.icon(
-                    onPressed: () async {
-                      final servers =
-                          ref.read(smbServersProvider).value ?? const [];
-                      await rescanSmbAlbums(servers);
-                      ref.invalidate(allSmbAlbumsProvider);
-                    },
-                    icon: Icon(Icons.refresh, size: 18, color: palette.textSecondary),
-                    label: Text('刷新', style: TextStyle(color: palette.textSecondary)),
-                  ),
-                ],
+    return ListView(
+      physics: const AlwaysScrollableScrollPhysics(
+        parent: BouncingScrollPhysics(),
+      ),
+      padding: EdgeInsets.fromLTRB(0, topInset, 0, bottomInset),
+      children: [
+        const Padding(
+          padding: EdgeInsets.fromLTRB(20, 0, 20, 4),
+          child: Text('相册', style: GalleryPreviewText.largeTitle),
+        ),
+        ..._buildLocalLibrary(localLibrary),
+        _smbHeader(smbServers, activeServer, activeId),
+        ..._buildSmbAlbums(smbServers, activeId),
+        Padding(
+          padding: const EdgeInsets.only(top: 4, bottom: 8),
+          child: Center(
+            child: Text(
+              smbServers.isEmpty ? '配置 SMB 服务器后展示远端相册' : '长按 SMB 相册可设置自定义封面',
+              style: const TextStyle(
+                fontSize: 12,
+                color: GalleryPreviewColors.textTertiary,
               ),
             ),
           ),
-          ref.watch(allSmbAlbumsProvider(activeServerId)).when(
-            loading: () => SliverToBoxAdapter(
-              child: SizedBox(
-                height: 200,
-                child: Center(child: CircularProgressIndicator(color: palette.accent)),
-              ),
-            ),
-            error: (err, _) => SliverToBoxAdapter(
-              child: Center(child: Text('加载失败: $err', style: TextStyle(color: palette.textSecondary))),
-            ),
-            data: (albums) {
-              if (albums.isEmpty) {
-                return SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.all(48),
-                    child: EmptyStateWidget(
-                      icon: Icons.folder_off,
-                      title: '暂无线 SMB 相册',
-                      subtitle: '请检查服务器 rootPath 设置是否正确',
-                    ),
-                  ),
-                );
-              }
-              return SliverToBoxAdapter(
-                child: _albumGrid(
-                  albums,
-                  onTap: _openSmbAlbum,
-                  onLongPress: _setSmbCover,
+        ),
+      ],
+    );
+  }
+
+  List<Widget> _buildLocalLibrary(AsyncValue<LocalLibrary> localLibrary) {
+    return localLibrary.when(
+      loading: () => [
+        const SizedBox(
+          height: 180,
+          child: Center(
+            child: CircularProgressIndicator(color: GalleryPreviewColors.accent),
+          ),
+        ),
+      ],
+      error: (err, _) => [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+          child: Center(
+            child: Text('加载失败: $err', style: GalleryPreviewText.secondary),
+          ),
+        ),
+      ],
+      data: (library) {
+        if (!library.canRead) {
+          return [
+            _LibraryState(
+              icon: Icons.lock_outline_rounded,
+              title: '需要相册访问权限',
+              subtitle: library.access == LocalAccess.restricted
+                  ? '系统限制了本应用读取相册，请在系统设置中为 米影相册 开启"存储/照片"权限。'
+                  : '米影相册 需要相册权限才能显示本地相册，请前往系统设置为 米影相册 开启权限。',
+              actions: [
+                _GlassActionButton(
+                  label: '打开设置',
+                  primary: true,
+                  onTap: () => PhotoService.openSettings(),
                 ),
-              );
-            },
+                const SizedBox(width: 12),
+                _GlassActionButton(
+                  label: '重新检测',
+                  onTap: () => ref.read(localLibraryProvider.notifier).load(),
+                ),
+              ],
+            ),
+          ];
+        }
+        if (library.blank) {
+          return [
+            _LibraryState(
+              icon: Icons.visibility_off_outlined,
+              title: '读不到任何照片',
+              subtitle:
+                  '已获得权限但仍读不到照片。MIUI 可能授予了"空白权限"，请在系统设置中先关闭再重新开启 米影相册 的存储/照片权限，然后重试。',
+              actions: [
+                _GlassActionButton(
+                  label: '打开设置',
+                  primary: true,
+                  onTap: () => PhotoService.openSettings(),
+                ),
+                const SizedBox(width: 12),
+                _GlassActionButton(
+                  label: '重新检测',
+                  onTap: () => ref.read(localLibraryProvider.notifier).load(),
+                ),
+              ],
+            ),
+          ];
+        }
+        if (library.view.isEmpty) {
+          return [
+            const _LibraryState(
+              icon: Icons.photo_library_outlined,
+              title: '暂无本地相册',
+              subtitle: '设备上还没有可显示的图片或视频',
+            ),
+          ];
+        }
+        return [
+          ..._albumSection('系统相册', library.view.system),
+          ..._albumSection('我的相册', library.view.mine),
+          ..._albumSection('更多相册', library.view.more),
+        ];
+      },
+    );
+  }
+
+  List<Widget> _albumSection(String title, List<Album> albums) {
+    if (albums.isEmpty) return const [];
+    return [
+      _sectionHeader(title),
+      _albumCovers(albums, onTap: _openAlbum),
+    ];
+  }
+
+  Widget _sectionHeader(String title) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 22, 20, 12),
+      child: Text(title, style: GalleryPreviewText.sectionTitle),
+    );
+  }
+
+  Widget _smbHeader(
+    List<SmbConfig> servers,
+    SmbConfig? activeServer,
+    String activeId,
+  ) {
+    final serverLabel = activeServer?.name ?? '添加服务器';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 22, 16, 12),
+      child: Row(
+        children: [
+          const Text('SMB 相册', style: GalleryPreviewText.sectionTitle),
+          const Spacer(),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 150),
+            child: GestureDetector(
+              onTap: servers.isEmpty
+                  ? () => Navigator.push(
+                        context,
+                        PageSlideTransition(child: const SettingsScreen()),
+                      )
+                  : () => showGalleryServerPicker(
+                        context,
+                        ref,
+                        activeId: activeId,
+                      ),
+              child: Container(
+                padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
+                decoration: BoxDecoration(
+                  color: GalleryPreviewColors.surface,
+                  borderRadius: BorderRadius.circular(17),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        serverLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: GalleryPreviewColors.textPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                    const Icon(Icons.expand_more_rounded,
+                        size: 18, color: GalleryPreviewColors.textSecondary),
+                  ],
+                ),
+              ),
+            ),
           ),
-          const SliverPadding(padding: EdgeInsets.only(bottom: 24)),
+          const SizedBox(width: 8),
+          GestureDetector(
+            onTap: _refreshSmb,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                color: GalleryPreviewColors.surface,
+                borderRadius: BorderRadius.circular(17),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (_refreshingSmb)
+                    const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: GalleryPreviewColors.accent,
+                      ),
+                    )
+                  else
+                    const Icon(Icons.refresh_rounded,
+                        size: 16, color: GalleryPreviewColors.textPrimary),
+                  const SizedBox(width: 4),
+                  const Text(
+                    '刷新',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: GalleryPreviewColors.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ],
+      ),
+    );
+  }
+
+  List<Widget> _buildSmbAlbums(List<SmbConfig> servers, String activeId) {
+    if (servers.isEmpty) {
+      return const [
+        _LibraryState(
+          icon: Icons.cloud_off_rounded,
+          title: '暂无线 SMB 相册',
+          subtitle: '请先在「设置 > SMB 服务器」中添加服务器',
+          compact: true,
+        ),
+      ];
+    }
+    return ref.watch(allSmbAlbumsProvider(activeId)).when(
+      loading: () => [
+        const SizedBox(
+          height: 170,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              CircularProgressIndicator(color: GalleryPreviewColors.accent),
+              SizedBox(height: 14),
+              Text('正在扫描 SMB 相册…', style: GalleryPreviewText.secondary),
+            ],
+          ),
+        ),
+      ],
+      error: (err, _) => [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+          child: Center(
+            child: Text('加载失败: $err',
+                textAlign: TextAlign.center,
+                style: GalleryPreviewText.secondary),
+          ),
+        ),
+      ],
+      data: (albums) {
+        if (albums.isEmpty) {
+          return const [
+            _LibraryState(
+              icon: Icons.folder_off_outlined,
+              title: '暂无线 SMB 相册',
+              subtitle: '请检查服务器 rootPath 设置是否正确',
+              compact: true,
+            ),
+          ];
+        }
+        return [
+          _albumCovers(
+            albums,
+            onTap: _openSmbAlbum,
+            onLongPress: _setSmbCover,
+          ),
+        ];
+      },
+    );
+  }
+
+  // 3 列圆角封面。
+  Widget _albumCovers(
+    List<Album> albums, {
+    void Function(Album album)? onTap,
+    void Function(Album album)? onLongPress,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Column(
+        children: [
+          for (var row = 0; row < (albums.length + 2) ~/ 3; row++)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 16),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (var col = 0; col < 3; col++)
+                    Expanded(
+                      child: Padding(
+                        padding: EdgeInsets.only(right: col < 2 ? 12 : 0),
+                        child: row * 3 + col < albums.length
+                            ? _AlbumCover(
+                                album: albums[row * 3 + col],
+                                onTap: onTap == null
+                                    ? null
+                                    : () => onTap(albums[row * 3 + col]),
+                                onLongPress: onLongPress == null
+                                    ? null
+                                    : () =>
+                                        onLongPress(albums[row * 3 + col]),
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  void _openAlbum(Album album) {
+    Navigator.push(
+      context,
+      PageSlideTransition(
+        child: PhotoGridScreen(
+          albumId: album.id,
+          albumName: album.name,
+          isLocal: true,
+        ),
       ),
     );
   }
@@ -277,178 +463,74 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen>
       ),
     );
     if (result != null && mounted) {
+      ref.invalidate(allSmbAlbumsProvider(serverId));
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('封面已更新'), duration: Duration(seconds: 1)),
+        const SnackBar(
+            content: Text('封面已更新'), duration: Duration(seconds: 1)),
       );
-      // 相册列表会自动刷新（getAlbums 会读取新的自定义封面）
     }
-  }
-
-  /// 本地相册按 MIUI 结构分为「系统相册 / 我的相册 / 更多相册」三段，
-  /// 其中第一段（系统相册）与小米相册一致不显示标题。
-  List<Widget> _localSections(LocalLibraryView view) {
-    return [
-      ..._albumSection(null, view.system, divider: false),
-      ..._albumSection('我的相册', view.mine, divider: true),
-      ..._albumSection('更多相册', view.more, divider: true),
-    ];
-  }
-
-  List<Widget> _albumSection(String? title, List<Album> albums,
-      {required bool divider}) {
-    if (albums.isEmpty) return const [];
-    final palette = MiPixPalette.of(context);
-    return [
-      if (divider)
-        SliverToBoxAdapter(
-          child: Padding(
-            padding: const EdgeInsets.only(top: 16),
-            child: Divider(
-              height: 1,
-              thickness: 1,
-              color: palette.divider,
-            ),
-          ),
-        ),
-      SliverToBoxAdapter(
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(16, divider ? 22 : 16, 16, 12),
-          child: title == null
-              ? const SizedBox.shrink()
-              : Text(
-                  title,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w500,
-                    color: palette.textSecondary,
-                  ),
-                ),
-        ),
-      ),
-      SliverToBoxAdapter(child: _albumGrid(albums)),
-    ];
-  }
-
-  /// 相册网格：3 列，卡片高度自适应（与小米相册一致，名称在封面下方）。
-  Widget _albumGrid(
-    List<Album> albums, {
-    void Function(Album album)? onTap,
-    void Function(Album album)? onLongPress,
-  }) {
-    const double gap = 12;
-    final rows = <Widget>[];
-    for (var start = 0; start < albums.length; start += 3) {
-      final end = (start + 3 <= albums.length) ? start + 3 : albums.length;
-      final row = albums.sublist(start, end);
-      rows.add(Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          for (var i = 0; i < 3; i++) ...[
-            if (i > 0) const SizedBox(width: gap),
-            Expanded(
-              child: i < row.length
-                  ? _AlbumCard(
-                      name: row[i].name,
-                      count: row[i].count,
-                      coverPath: row[i].coverPath,
-                      source: row[i].source,
-                      icon: row[i].id == SystemAlbum.videos
-                          ? Icons.videocam
-                          : null,
-                      onTap: () => (onTap ?? _openAlbum)(row[i]),
-                      onLongPress: onLongPress == null
-                          ? null
-                          : () => onLongPress(row[i]),
-                    )
-                  : const SizedBox.shrink(),
-            ),
-          ],
-        ],
-      ));
-      if (end < albums.length) rows.add(const SizedBox(height: 18));
-    }
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16),
-      child:
-          Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: rows),
-    );
-  }
-
-  void _openAlbum(Album album) {
-    Navigator.push(
-      context,
-      PageSlideTransition(
-        child: PhotoGridScreen(
-          albumId: album.id,
-          albumName: album.name,
-          isLocal: true,
-        ),
-      ),
-    );
   }
 }
 
-class _AlbumCard extends StatelessWidget {
-  final String name;
-  final int count;
-  final String? coverPath;
-  final IconData? icon;
-  final MediaSource source;
-  final VoidCallback onTap;
-  final VoidCallback? onLongPress;
-
-  const _AlbumCard({
-    required this.name,
-    required this.count,
-    this.coverPath,
-    this.icon,
-    required this.source,
+class _AlbumCover extends StatelessWidget {
+  const _AlbumCover({
+    required this.album,
     required this.onTap,
-    this.onLongPress,
+    required this.onLongPress,
   });
 
-  /// 与小米相册一致：封面为正方形（1:1、圆角 12），
-  /// 相册名与张数排在封面下方（名称近黑、数量灰色）。
+  final Album album;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+
   @override
   Widget build(BuildContext context) {
-    final palette = MiPixPalette.of(context);
-    return BounceTap(
+    final source = album.source;
+    final coverPath = album.coverPath;
+    final isVideoAlbum = album.id == SystemAlbum.videos;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: onTap,
       onLongPress: onLongPress,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
         children: [
           AspectRatio(
-            aspectRatio: 1.0,
+            aspectRatio: 1,
             child: ClipRRect(
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(18),
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  if (coverPath != null)
+                  if (coverPath != null && coverPath.isNotEmpty)
                     if (source is SmbSource)
                       SmbRemoteImage(
-                        serverId: (source as SmbSource).serverId,
-                        remotePath: coverPath!,
+                        serverId: source.serverId,
+                        remotePath: coverPath,
                       )
                     else
                       ThumbImage(
-                        path: coverPath!,
+                        path: coverPath,
                         fit: BoxFit.cover,
                         cacheWidth: 400,
-                        errorBuilder: (_, __, ___) => _placeholder(context),
+                        errorBuilder: (_, __, ___) =>
+                            _placeholder(isVideoAlbum),
                       )
                   else
-                    _placeholder(context),
-                  if (icon == Icons.videocam)
-                    const Positioned(
-                      left: 6,
-                      bottom: 6,
-                      child: Icon(
-                        Icons.play_circle_fill,
-                        size: 22,
-                        color: Colors.white,
+                    _placeholder(isVideoAlbum),
+                  if (isVideoAlbum)
+                    Positioned(
+                      left: 8,
+                      bottom: 8,
+                      child: Container(
+                        width: 24,
+                        height: 24,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: Colors.black.withValues(alpha: 0.35),
+                        ),
+                        child: const Icon(Icons.play_arrow_rounded,
+                            size: 16, color: Colors.white),
                       ),
                     ),
                 ],
@@ -457,39 +539,116 @@ class _AlbumCard extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Text(
-            name,
-            style: TextStyle(
-              fontSize: 15,
-              fontWeight: FontWeight.w500,
-              color: palette.textPrimary,
-              height: 1.2,
+            album.name,
+            style: const TextStyle(
+              fontSize: 14.5,
+              fontWeight: FontWeight.w600,
+              color: GalleryPreviewColors.textPrimary,
             ),
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
           ),
-          const SizedBox(height: 1),
-          Text(
-            '$count',
-            style: TextStyle(
-              fontSize: 13,
-              color: palette.textSecondary,
-              height: 1.2,
-            ),
-          ),
+          const SizedBox(height: 2),
+          Text('${album.count}', style: GalleryPreviewText.secondary),
         ],
       ),
     );
   }
 
-  Widget _placeholder(BuildContext context) {
-    final palette = MiPixPalette.of(context);
+  Widget _placeholder(bool isVideoAlbum) {
     return Container(
-      color: palette.fill,
+      color: GalleryPreviewColors.fill,
       child: Center(
         child: Icon(
-          icon ?? Icons.folder,
-          size: 40,
-          color: palette.textSecondary.withValues(alpha: 0.6),
+          isVideoAlbum ? Icons.videocam_outlined : Icons.folder_rounded,
+          size: 36,
+          color: GalleryPreviewColors.textTertiary,
+        ),
+      ),
+    );
+  }
+}
+
+class _LibraryState extends StatelessWidget {
+  const _LibraryState({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    this.actions,
+    this.compact = false,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final List<Widget>? actions;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.fromLTRB(32, compact ? 16 : 36, 32, compact ? 12 : 30),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon,
+              size: compact ? 40 : 54,
+              color: GalleryPreviewColors.textTertiary),
+          const SizedBox(height: 12),
+          Text(
+            title,
+            style: const TextStyle(
+              fontSize: 17,
+              fontWeight: FontWeight.w600,
+              color: GalleryPreviewColors.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            subtitle,
+            textAlign: TextAlign.center,
+            style: GalleryPreviewText.secondary.copyWith(height: 1.5),
+          ),
+          if (actions != null) ...[
+            const SizedBox(height: 18),
+            Row(mainAxisAlignment: MainAxisAlignment.center, children: actions!),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _GlassActionButton extends StatelessWidget {
+  const _GlassActionButton({
+    required this.label,
+    required this.onTap,
+    this.primary = false,
+  });
+
+  final String label;
+  final VoidCallback onTap;
+  final bool primary;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        height: 42,
+        padding: const EdgeInsets.symmetric(horizontal: 20),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: primary ? GalleryPreviewColors.accent : GalleryPreviewColors.fill,
+          borderRadius: BorderRadius.circular(21),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 14.5,
+            fontWeight: FontWeight.w600,
+            color: primary ? Colors.white : GalleryPreviewColors.textPrimary,
+          ),
         ),
       ),
     );

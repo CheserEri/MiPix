@@ -1,17 +1,22 @@
+import 'dart:async';
 import 'dart:io';
+import 'package:fluid_glass/fluid_glass.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
+import '../design_preview/glass_kit.dart';
+import '../design_preview/preview_menus.dart';
+import '../design_preview/preview_theme.dart';
 import '../models/models.dart';
+import '../providers/app_provider.dart';
 import '../providers/transfer_provider.dart';
 import '../providers/smb_provider.dart';
 import '../services/smb_service.dart';
 import '../services/download_service.dart';
 import '../services/local_storage_service.dart';
 import '../services/remote_video_proxy.dart';
-import '../utils/mipix_theme.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:exif/exif.dart' as exif_pkg;
@@ -42,7 +47,7 @@ const SystemUiOverlayStyle _videoChromeOverlayStyle = SystemUiOverlayStyle(
   systemStatusBarContrastEnforced: false,
 );
 
-class PhotoViewerScreen extends StatefulWidget {
+class PhotoViewerScreen extends ConsumerStatefulWidget {
   final List<MediaItem> photos;
   final int initialIndex;
   final bool isRemote;
@@ -59,22 +64,27 @@ class PhotoViewerScreen extends StatefulWidget {
   });
 
   @override
-  State<PhotoViewerScreen> createState() => _PhotoViewerScreenState();
+  ConsumerState<PhotoViewerScreen> createState() => _PhotoViewerScreenState();
 }
 
-class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
+class _PhotoViewerScreenState extends ConsumerState<PhotoViewerScreen> {
   late final PageController _pageController;
   late int _currentIndex;
-  bool _showUI = false;
 
   /// 当前页是否处于放大状态。放大时禁用 PageView 翻页，
   /// 否则拖动图片会误触发左右翻页。
   bool _isZoomed = false;
 
+  final LayerBackdrop _backdrop = LayerBackdrop();
+  bool _moreOpen = false;
+  bool _detailsOpen = false;
+
   void _handlePageChanged(int index) {
     setState(() {
       _currentIndex = index;
       _isZoomed = false; // 翻页后回到 1x，恢复左右滑动
+      _moreOpen = false;
+      _detailsOpen = false;
     });
   }
 
@@ -91,18 +101,14 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   @override
   void initState() {
     super.initState();
+    unawaited(FluidGlass.ensureInitialized());
     _currentIndex = widget.initialIndex;
     _pageController = PageController(initialPage: widget.initialIndex);
-    Future.delayed(const Duration(milliseconds: 400), () {
-      if (mounted) setState(() => _showUI = true);
-      Future.delayed(const Duration(seconds: 2), () {
-        if (mounted) setState(() => _showUI = false);
-      });
-    });
   }
 
   @override
   void dispose() {
+    _backdrop.dispose();
     _pageController.dispose();
     super.dispose();
   }
@@ -110,191 +116,271 @@ class _PhotoViewerScreenState extends State<PhotoViewerScreen> {
   @override
   Widget build(BuildContext context) {
     final photo = widget.photos[_currentIndex];
-    // 视频页拥有独立的小米风格白色栏与播放控制，因此不再叠加通用黑色 UI。
     final isVideo = photo.isVideo;
-    // 限制解码尺寸：原图（如 4032×2268）全分辨率解码会产生数十 MB 位图，
-    // 翻页时多页并存会拖垮光栅线程。按屏幕宽度的 2 倍解码，
-    // 既大幅降低内存/解码开销，又保留一定放大画质。
+    final isRemote = widget.isRemote;
     final mq = MediaQuery.of(context);
     final maxDecodeWidth = (mq.size.width * mq.devicePixelRatio * 2).round();
+    final bottomSafe = mq.padding.bottom;
+    final servers =
+        ref.watch(smbServersProvider).valueOrNull ?? const <SmbConfig>[];
+    final hasServers = servers.isNotEmpty;
+    final date = photo.modifiedAt;
+    final timeText = '${_two(date.hour)}:${_two(date.minute)}';
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: _viewerOverlayStyle,
+      value: const SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: Brightness.dark,
+        statusBarBrightness: Brightness.light,
+        systemNavigationBarColor: Colors.transparent,
+        systemNavigationBarIconBrightness: Brightness.dark,
+        systemNavigationBarDividerColor: Colors.transparent,
+        systemNavigationBarContrastEnforced: false,
+        systemStatusBarContrastEnforced: false,
+      ),
       child: Scaffold(
-      backgroundColor: Colors.black,
-      body: GestureDetector(
-        onTap: () => setState(() => _showUI = !_showUI),
-        child: Stack(
+        backgroundColor: Colors.white,
+        body: Stack(
           fit: StackFit.expand,
           children: [
-            PageView.builder(
-              controller: _pageController,
-              // 放大时禁用翻页，避免拖动图片时误翻页；
-              // 未放大时交还 PageView，保证左右滑动顺畅切换上一张/下一张。
-              physics: _isZoomed
-                  ? const NeverScrollableScrollPhysics()
-                  : const PageScrollPhysics(),
-              onPageChanged: _handlePageChanged,
-              itemCount: widget.photos.length,
-              itemBuilder: (context, index) {
-                final item = widget.photos[index];
-                if (item.isVideo) {
-                  // 视频页自己负责白底顶栏、控制胶囊与底部操作栏，
-                  // 因此查看页的通用黑色半透明 UI 不再叠加。
-                  return widget.isRemote
-                      ? _RemoteVideoPlayer(
-                          key: ValueKey(index),
-                          photo: item,
-                          serverId: widget.serverId ?? '',
-                          isActive: index == _currentIndex,
-                          index: index,
-                          count: widget.photos.length,
-                        )
-                      : _LocalVideoPlayer(
-                          key: ValueKey(index),
-                          photo: item,
-                          isActive: index == _currentIndex,
-                          index: index,
-                          count: widget.photos.length,
-                        );
-                }
-                return RepaintBoundary(
-                  child: _ZoomableImage(
-                    key: ValueKey(index),
-                    index: index,
-                    isActive: index == _currentIndex,
-                    onZoomChanged: _handleZoomChanged,
-                    child: widget.isRemote
-                        ? _RemotePhotoViewer(
-                            serverId: widget.serverId ?? '',
-                            remotePath: item.path,
-                            name: item.name,
-                            maxDecodeWidth: maxDecodeWidth)
-                        : Image.file(
-                            File(item.path),
-                            fit: BoxFit.contain,
-                            cacheWidth: maxDecodeWidth,
-                            errorBuilder: (_, __, ___) => Container(
-                              color: Colors.black,
-                              child: const Icon(Icons.broken_image,
-                                  size: 64, color: Color(0x1FFFFFFF)),
-                            ),
-                          ),
-                  ),
-                );
-              },
+            Positioned.fill(
+              child: BackdropLayer(
+                backdrop: _backdrop,
+                child: PageView.builder(
+                  controller: _pageController,
+                  // 放大时禁用翻页，避免拖动图片时误翻页；
+                  // 未放大时交还 PageView，保证左右滑动顺畅切换上一张/下一张。
+                  physics: _isZoomed
+                      ? const NeverScrollableScrollPhysics()
+                      : const PageScrollPhysics(),
+                  onPageChanged: _handlePageChanged,
+                  itemCount: widget.photos.length,
+                  itemBuilder: (context, index) {
+                    final item = widget.photos[index];
+                    if (item.isVideo) {
+                      return widget.isRemote
+                          ? _RemoteVideoPlayer(
+                              key: ValueKey(index),
+                              photo: item,
+                              serverId: widget.serverId ?? '',
+                              isActive: index == _currentIndex,
+                              index: index,
+                              count: widget.photos.length,
+                            )
+                          : _LocalVideoPlayer(
+                              key: ValueKey(index),
+                              photo: item,
+                              isActive: index == _currentIndex,
+                              index: index,
+                              count: widget.photos.length,
+                            );
+                    }
+                    return RepaintBoundary(
+                      child: _ZoomableImage(
+                        key: ValueKey(index),
+                        index: index,
+                        isActive: index == _currentIndex,
+                        onZoomChanged: _handleZoomChanged,
+                        child: widget.isRemote
+                            ? _RemotePhotoViewer(
+                                serverId: widget.serverId ?? '',
+                                remotePath: item.path,
+                                name: item.name,
+                                maxDecodeWidth: maxDecodeWidth)
+                            : Image.file(
+                                File(item.path),
+                                fit: BoxFit.contain,
+                                cacheWidth: maxDecodeWidth,
+                                errorBuilder: (_, __, ___) => Container(
+                                  color: Colors.white,
+                                  child: const Icon(Icons.broken_image,
+                                      size: 64,
+                                      color: GalleryPreviewColors.textTertiary),
+                                ),
+                              ),
+                      ),
+                    );
+                  },
+                ),
+              ),
             ),
             if (!isVideo) ...[
-            // 该渐变层只是装饰，必须显式忽略指针：
-            // Opacity 即便为 0 仍会把命中测试交给子节点，若子层可命中
-            // 就会整体遮挡下方 PageView 的翻页与捏合手势。
-            IgnorePointer(
-              child: AnimatedOpacity(
-                opacity: _showUI ? 1.0 : 0.0,
-                duration: const Duration(milliseconds: 250),
-                child: Container(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [
-                        Colors.black.withValues(alpha: 0.6),
-                        Colors.transparent,
-                        Colors.transparent,
-                        Colors.black.withValues(alpha: 0.7),
-                      ],
-                      stops: const [0.0, 0.2, 0.7, 1.0],
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: ColoredBox(
+                  color: Colors.white,
+                  child: SafeArea(
+                    bottom: false,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(4, 4, 16, 8),
+                      child: Row(
+                        children: [
+                          IconButton(
+                            onPressed: () => Navigator.pop(context),
+                            icon: const Icon(Icons.arrow_back_ios_new_rounded,
+                                size: 22,
+                                color: GalleryPreviewColors.textPrimary),
+                          ),
+                          const SizedBox(width: 2),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  '${date.year}年${date.month}月${date.day}日',
+                                  style: const TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w700,
+                                    color: GalleryPreviewColors.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '$timeText · ${_currentIndex + 1}/${widget.photos.length}',
+                                  style: GalleryPreviewText.secondary,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-            // UI 隐藏时完全不参与命中测试，避免遮挡 PageView 的翻页与缩放手势。
-            IgnorePointer(
-              ignoring: !_showUI,
-              child: AnimatedOpacity(
-              opacity: _showUI ? 1.0 : 0.0,
-              duration: const Duration(milliseconds: 250),
-              child: SafeArea(
-                child: Column(
-                  children: [
-                    // 顶部栏：使用轻量半透明容器替代 BackdropFilter 玻璃层。
-                    // BackdropFilter 每帧都要 saveLayer + 高斯模糊整个背景，
-                    // 翻页/缩放时会持续触发重模糊，是查看页主要掉帧来源。
-                    Container(
-                      margin: const EdgeInsets.all(12),
-                      clipBehavior: Clip.antiAlias,
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.45),
-                        borderRadius: BorderRadius.circular(16),
+              Positioned(
+                left: 20,
+                right: 20,
+                bottom: 28 + bottomSafe,
+                child: isRemote
+                    ? GalleryGlassToolbar(
+                        backdrop: _backdrop,
+                        items: [
+                          (
+                            Icons.ios_share_outlined,
+                            '发送',
+                            () => _sharePhotoAction(
+                              context,
+                              ref,
+                              photo,
+                              isRemote: true,
+                              serverId: widget.serverId,
+                            ),
+                          ),
+                          (
+                            Icons.download_outlined,
+                            '下载',
+                            () => _downloadRemoteAction(
+                              context,
+                              ref,
+                              photo,
+                              widget.serverId,
+                            ),
+                          ),
+                          (
+                            Icons.more_horiz_rounded,
+                            '更多',
+                            () => setState(() {
+                              _moreOpen = !_moreOpen;
+                              _detailsOpen = false;
+                            }),
+                          ),
+                        ],
+                      )
+                    : GalleryGlassToolbar(
+                        backdrop: _backdrop,
+                        items: [
+                          (
+                            Icons.ios_share_outlined,
+                            '发送',
+                            () => _sharePhotoAction(context, ref, photo),
+                          ),
+                          (
+                            Icons.delete_outline_rounded,
+                            '删除',
+                            () => _deleteLocalAction(context, ref, photo),
+                          ),
+                          (
+                            Icons.more_horiz_rounded,
+                            '更多',
+                            () => setState(() {
+                              _moreOpen = !_moreOpen;
+                              _detailsOpen = false;
+                            }),
+                          ),
+                        ],
                       ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 4),
-                        child: Row(
-                          children: [
-                            IconButton(
-                              icon: const Icon(Icons.arrow_back,
-                                  color: Colors.white),
-                              onPressed: () => Navigator.pop(context),
-                            ),
-                            Expanded(
-                              // 两行居中标题（对齐小米相册）：上行日期，下行时间 · 序号。
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(
-                                    '${photo.modifiedAt.year}年${photo.modifiedAt.month}月${photo.modifiedAt.day}日',
-                                    style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 15,
-                                        fontWeight: FontWeight.w600),
-                                    textAlign: TextAlign.center,
-                                  ),
-                                  const SizedBox(height: 1),
-                                  Text(
-                                    '${_two(photo.modifiedAt.hour)}:${_two(photo.modifiedAt.minute)} · '
-                                    '${_currentIndex + 1}/${widget.photos.length}',
-                                    style: const TextStyle(
-                                        color: Colors.white70,
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w400),
-                                    textAlign: TextAlign.center,
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 48),
-                          ],
+              ),
+              if (_moreOpen)
+                Positioned.fill(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => setState(() => _moreOpen = false),
+                    child: ColoredBox(
+                      color: Colors.transparent,
+                      child: Align(
+                        alignment: Alignment.bottomRight,
+                        child: Padding(
+                          padding: EdgeInsets.only(
+                            right: 20,
+                            bottom: 28 + bottomSafe + 74 + 12,
+                          ),
+                          child: ViewerMoreMenu(
+                            backdrop: _backdrop,
+                            onBackupSmb: (!isRemote && hasServers)
+                                ? () {
+                                    setState(() => _moreOpen = false);
+                                    _backupPhotoAction(context, ref, photo);
+                                  }
+                                : null,
+                            onDetails: () => setState(() {
+                              _moreOpen = false;
+                              _detailsOpen = true;
+                            }),
+                          ),
                         ),
                       ),
                     ),
-                    const Spacer(),
-                    // 底部操作栏同样去掉玻璃模糊，改为半透明纯色。
-                    Container(
-                      margin: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                      clipBehavior: Clip.antiAlias,
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.55),
-                        borderRadius: BorderRadius.circular(24),
-                      ),
-                      // 外层 Column 已用 SafeArea 避开底部手势条，这里不再嵌套 SafeArea，
-                      // 否则底部安全区会被叠加两次，在小白条上方形成一条多余的黑边。
-                      child: _BottomActionBar(
-                        photo: photo,
-                        isRemote: widget.isRemote,
-                        serverId: widget.serverId,
+                  ),
+                ),
+              if (_detailsOpen)
+                Positioned.fill(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => setState(() => _detailsOpen = false),
+                    child: ColoredBox(
+                      color: Colors.transparent,
+                      child: Align(
+                        alignment: Alignment.bottomCenter,
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(16, 0, 16, 20 + bottomSafe),
+                          child: GalleryGlassPanel(
+                            backdrop: _backdrop,
+                            width: double.infinity,
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxHeight: mq.size.height * 0.66,
+                              ),
+                              child: SingleChildScrollView(
+                                child: _DetailsContent(
+                                  photo: photo,
+                                  isRemote: isRemote,
+                                  serverId: widget.serverId,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
-                  ],
+                  ),
                 ),
-              ),
-            ),
-            ),
             ],
           ],
         ),
-      ),
       ),
     );
   }
@@ -534,144 +620,74 @@ class _ZoomableImageState extends State<_ZoomableImage>
   }
 }
 
-class _BottomActionBar extends ConsumerWidget {
-  final MediaItem photo;
-  final bool isRemote;
-  final String? serverId;
-
-  /// 视频页使用白底操作栏（对齐小米相册），图标与文字改为深色。
-  final bool light;
-
-  const _BottomActionBar({
-    required this.photo,
-    required this.isRemote,
-    this.serverId,
-    this.light = false,
-  });
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    // SMB 云相册：只保留「下载」。
+Future<void> _sharePhotoAction(
+  BuildContext context,
+  WidgetRef ref,
+  MediaItem photo, {
+  bool isRemote = false,
+  String? serverId,
+}) async {
+  try {
     if (isRemote) {
-      return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [
-            _ActionButton(
-              icon: Icons.download_outlined,
-              label: '下载',
-              light: light,
-              onTap: () => _downloadRemote(context),
-            ),
-          ],
-        ),
+      final servers = await LocalStorageService().getSmbServers();
+      final server = servers.firstWhere((s) => s.id == serverId);
+      final data = await SmbService().readFile(server, photo.path);
+      final tempDir = await getTemporaryDirectory();
+      final tempFile = File('${tempDir.path}/${photo.name}');
+      await tempFile.writeAsBytes(data);
+      await Share.shareXFiles([XFile(tempFile.path)], text: photo.name);
+    } else {
+      await Share.shareXFiles([XFile(photo.path)], text: photo.name);
+    }
+  } catch (e) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('分享失败: $e')),
       );
     }
+  }
+}
 
-    // 本地相册：对齐小米相册五键（发送 / 编辑 / 收藏 / 删除 / 更多）。
-    final servers = ref.watch(smbServersProvider).valueOrNull ?? [];
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-        children: [
-          _ActionButton(
-            icon: Icons.ios_share,
-            label: '发送',
-            light: light,
-            onTap: () => _sharePhoto(context),
-          ),
-          _ActionButton(
-            icon: Icons.edit_outlined,
-            label: '编辑',
-            light: light,
-            onTap: () => _notSupported(context, '编辑'),
-          ),
-          _ActionButton(
-            icon: Icons.favorite_border,
-            label: '收藏',
-            light: light,
-            onTap: () => _notSupported(context, '收藏'),
-          ),
-          _ActionButton(
-            icon: Icons.delete_outline,
-            label: '删除',
-            light: light,
-            onTap: () => _deleteLocal(context),
-          ),
-          _ActionButton(
-            icon: Icons.more_horiz,
-            label: '更多',
-            light: light,
-            onTap: () => _showMore(context, ref, servers),
-          ),
-        ],
-      ),
+/// 删除本地照片（走系统 MediaStore，会弹出系统确认框）。
+Future<void> _deleteLocalAction(
+  BuildContext context,
+  WidgetRef ref,
+  MediaItem photo,
+) async {
+  final messenger = ScaffoldMessenger.of(context);
+  try {
+    final deleted = await PhotoManager.editor.deleteWithIds([photo.id]);
+    if (deleted.isEmpty) return; // 用户在系统确认框中取消
+    if (context.mounted) Navigator.pop(context, true);
+    messenger.showSnackBar(const SnackBar(content: Text('已删除')));
+  } catch (e) {
+    messenger.showSnackBar(SnackBar(content: Text('删除失败: $e')));
+  }
+}
+
+Future<void> _backupPhotoAction(
+  BuildContext context,
+  WidgetRef ref,
+  MediaItem photo,
+) async {
+  final servers = ref.read(smbServersProvider).valueOrNull ?? const <SmbConfig>[];
+  if (servers.isEmpty) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('请先添加 SMB 服务器')),
     );
+    return;
   }
-
-  void _notSupported(BuildContext context, String name) {
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text('$name 暂不支持')));
-  }
-
-  /// 「更多」菜单：对齐小米相册——纯文字列表、大圆角弹层、无图标。
-  void _showMore(BuildContext context, WidgetRef ref, List<SmbConfig> servers) {
-    final palette = MiPixPalette.of(context);
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: palette.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
-      builder: (ctx) => SafeArea(
-        top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const SizedBox(height: 6),
-            if (servers.isNotEmpty)
-              _MoreMenuItem(
-                label: '备份到 SMB',
-                onTap: () {
-                  Navigator.pop(ctx);
-                  _backup(context, ref, servers.first.id);
-                },
-              ),
-            _MoreMenuItem(
-              label: '详情',
-              onTap: () {
-                Navigator.pop(ctx);
-                _showInfo(context);
-              },
-            ),
-            const SizedBox(height: 10),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// 删除本地照片（走系统 MediaStore，会弹出系统确认框）。
-  Future<void> _deleteLocal(BuildContext context) async {
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      final deleted = await PhotoManager.editor.deleteWithIds([photo.id]);
-      if (deleted.isEmpty) return; // 用户在系统确认框中取消
-      if (context.mounted) Navigator.pop(context, true);
-      messenger.showSnackBar(const SnackBar(content: Text('已删除')));
-    } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('删除失败: $e')));
-    }
-  }
-
-  Future<void> _backup(BuildContext context, WidgetRef ref, String serverId) async {
+  final activeId = ref.read(effectiveServerIdProvider);
+  final server = servers.firstWhere(
+    (s) => s.id == activeId,
+    orElse: () => servers.first,
+  );
+  try {
     final result = await ref.read(transfersProvider.notifier).backupPhotos(
-          serverId,
+          server.id,
           [photo.path],
         );
+    unawaited(ref.read(defaultServerProvider.notifier).select(server.id));
     final String message;
     if (result.allAlreadyBackedUp) {
       message = '该照片已在服务器上，无需重复备份';
@@ -692,64 +708,215 @@ class _BottomActionBar extends ConsumerWidget {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message)),
     );
+  } catch (e) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('备份失败: $e')),
+    );
   }
+}
 
-  Future<void> _sharePhoto(BuildContext context) async {
-    try {
-      if (isRemote) {
-        final servers = await LocalStorageService().getSmbServers();
-        final server = servers.firstWhere((s) => s.id == serverId);
-        final data = await SmbService().readFile(server, photo.path);
-        final tempDir = await getTemporaryDirectory();
-        final tempFile = File('${tempDir.path}/${photo.name}');
-        await tempFile.writeAsBytes(data);
-        await Share.shareXFiles([XFile(tempFile.path)], text: photo.name);
-      } else {
-        await Share.shareXFiles([XFile(photo.path)], text: photo.name);
-      }
-    } catch (e) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('分享失败: $e')),
-        );
-      }
+Future<void> _downloadRemoteAction(
+  BuildContext context,
+  WidgetRef ref,
+  MediaItem photo,
+  String? serverId,
+) async {
+  final messenger = ScaffoldMessenger.of(context);
+  try {
+    final servers = await LocalStorageService().getSmbServers();
+    final server = servers.firstWhere((s) => s.id == serverId);
+    // 统一走 DownloadService：按来源相册归类，视频流式落盘（不再整段进内存）。
+    final outcome = await DownloadService.downloadOne(server, photo);
+    if (!outcome.success) {
+      throw Exception(outcome.error ?? '写入系统相册失败');
     }
+    messenger.showSnackBar(SnackBar(content: Text(_downloadMessage(outcome))));
+  } catch (e) {
+    messenger.showSnackBar(SnackBar(content: Text('下载失败: $e')));
   }
+}
 
-  Future<void> _downloadRemote(BuildContext context) async {
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      final servers = await LocalStorageService().getSmbServers();
-      final server = servers.firstWhere((s) => s.id == serverId);
-      // 统一走 DownloadService：按来源相册归类，视频流式落盘（不再整段进内存）。
-      final outcome = await DownloadService.downloadOne(server, photo);
-      if (!outcome.success) {
-        throw Exception(outcome.error ?? '写入系统相册失败');
-      }
-      messenger.showSnackBar(SnackBar(content: Text(_downloadMessage(outcome))));
-    } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('下载失败: $e')));
-    }
+/// 下载结果文案：系统忽略目标目录时必须明确告知，避免用户找不到文件。
+String _downloadMessage(DownloadOutcome outcome) {
+  if (outcome.legacyPathIgnored) {
+    return '已保存，但当前系统（Android 9 及以下）不支持指定相册目录，'
+        '文件位于系统默认相册';
   }
-
-  /// 下载结果文案：系统忽略目标目录时必须明确告知，避免用户找不到文件。
-  String _downloadMessage(DownloadOutcome outcome) {
-    if (outcome.legacyPathIgnored) {
-      return '已保存，但当前系统（Android 9 及以下）不支持指定相册目录，'
-          '文件位于系统默认相册';
-    }
-    final buffer = StringBuffer('已保存到系统相册 ${outcome.relativePath}');
-    if (outcome.usedFallback) {
-      buffer.write('（来源相册名不可用，已回退到默认目录）');
-    }
-    return buffer.toString();
+  final buffer = StringBuffer('已保存到系统相册 ${outcome.relativePath}');
+  if (outcome.usedFallback) {
+    buffer.write('（来源相册名不可用，已回退到默认目录）');
   }
+  return buffer.toString();
+}
 
-  /// 打开照片详情页（对齐小米相册「详情」：整页、返回 + 居中标题 + 标签/值行）。
-  void _showInfo(BuildContext context) {
-    Navigator.push(
-      context,
-      MaterialPageRoute(builder: (_) => _PhotoDetailScreen(photo: photo)),
+void _showMoreSheet(
+  BuildContext context,
+  WidgetRef ref,
+  MediaItem photo, {
+  required bool isRemote,
+  String? serverId,
+  required bool hasServers,
+}) {
+  showModalBottomSheet(
+    context: context,
+    backgroundColor: Colors.white,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    ),
+    builder: (ctx) => SafeArea(
+      top: false,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const SizedBox(height: 8),
+          if (!isRemote && hasServers)
+            _SheetMenuItem(
+              label: '备份到 SMB',
+              onTap: () {
+                Navigator.pop(ctx);
+                _backupPhotoAction(context, ref, photo);
+              },
+            ),
+          _SheetMenuItem(
+            label: '详情',
+            onTap: () {
+              Navigator.pop(ctx);
+              _showDetailsSheet(
+                context,
+                photo,
+                isRemote: isRemote,
+                serverId: serverId,
+              );
+            },
+          ),
+          const SizedBox(height: 10),
+        ],
+      ),
+    ),
+  );
+}
+
+void _showDetailsSheet(
+  BuildContext context,
+  MediaItem photo, {
+  required bool isRemote,
+  String? serverId,
+}) {
+  showModalBottomSheet(
+    context: context,
+    backgroundColor: Colors.white,
+    isScrollControlled: true,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    ),
+    builder: (ctx) => SafeArea(
+      top: false,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(ctx).size.height * 0.72,
+        ),
+        child: SingleChildScrollView(
+          child: _DetailsContent(
+            photo: photo,
+            isRemote: isRemote,
+            serverId: serverId,
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+class _BottomActionBar extends ConsumerWidget {
+  final MediaItem photo;
+  final bool isRemote;
+  final String? serverId;
+
+  /// 视频页使用白底操作栏，图标与文字为深色。
+  final bool light;
+
+  const _BottomActionBar({
+    required this.photo,
+    required this.isRemote,
+    this.serverId,
+    this.light = true,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final servers = ref.watch(smbServersProvider).valueOrNull ?? const [];
+    final hasServers = servers.isNotEmpty;
+    if (isRemote) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          children: [
+            _ActionButton(
+              icon: Icons.ios_share_outlined,
+              label: '发送',
+              light: light,
+              onTap: () => _sharePhotoAction(context, ref, photo,
+                  isRemote: true, serverId: serverId),
+            ),
+            _ActionButton(
+              icon: Icons.download_outlined,
+              label: '下载',
+              light: light,
+              onTap: () =>
+                  _downloadRemoteAction(context, ref, photo, serverId),
+            ),
+            _ActionButton(
+              icon: Icons.more_horiz_rounded,
+              label: '更多',
+              light: light,
+              onTap: () => _showMoreSheet(
+                context,
+                ref,
+                photo,
+                isRemote: true,
+                serverId: serverId,
+                hasServers: hasServers,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        children: [
+          _ActionButton(
+            icon: Icons.ios_share_outlined,
+            label: '发送',
+            light: light,
+            onTap: () => _sharePhotoAction(context, ref, photo),
+          ),
+          _ActionButton(
+            icon: Icons.delete_outline_rounded,
+            label: '删除',
+            light: light,
+            onTap: () => _deleteLocalAction(context, ref, photo),
+          ),
+          _ActionButton(
+            icon: Icons.more_horiz_rounded,
+            label: '更多',
+            light: light,
+            onTap: () => _showMoreSheet(
+              context,
+              ref,
+              photo,
+              isRemote: false,
+              hasServers: hasServers,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -764,13 +931,12 @@ class _ActionButton extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onTap,
-    this.light = false,
+    this.light = true,
   });
 
   @override
   Widget build(BuildContext context) {
-    // 对齐小米相册：图标在上、文字在下，无背景框。
-    final color = light ? const Color(0xFF1A1A1A) : Colors.white;
+    final color = light ? GalleryPreviewColors.textPrimary : Colors.white;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: onTap,
@@ -780,12 +946,31 @@ class _ActionButton extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             Icon(icon, color: color, size: 24),
-            const SizedBox(height: 6),
+            const SizedBox(height: 4),
             Text(label,
                 style: TextStyle(
-                    color: color, fontSize: 11, fontWeight: FontWeight.w500)),
+                    color: color, fontSize: 11.5, fontWeight: FontWeight.w600)),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// 「更多」弹层菜单项。
+class _SheetMenuItem extends StatelessWidget {
+  final String label;
+  final VoidCallback onTap;
+
+  const _SheetMenuItem({required this.label, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+        child: Text(label, style: GalleryPreviewText.rowTitle),
       ),
     );
   }
@@ -1159,8 +1344,8 @@ class _VideoTopBar extends StatelessWidget {
           children: [
             IconButton(
               onPressed: () => Navigator.pop(context),
-              icon: const Icon(Icons.arrow_back_ios_new,
-                  size: 20, color: Color(0xFF1A1A1A)),
+              icon: const Icon(Icons.arrow_back_ios_new_rounded,
+                  size: 20, color: GalleryPreviewColors.textPrimary),
             ),
             Expanded(
               child: Column(
@@ -1170,19 +1355,16 @@ class _VideoTopBar extends StatelessWidget {
                   Text(
                     '${date.year}年${date.month}月${date.day}日',
                     style: const TextStyle(
-                      fontSize: 16,
+                      fontSize: 18,
                       fontWeight: FontWeight.w700,
-                      color: Color(0xFF1A1A1A),
+                      color: GalleryPreviewColors.textPrimary,
                     ),
                   ),
                   const SizedBox(height: 2),
                   Text(
                     '${_two(date.hour)}:${_two(date.minute)} · '
                     '${index + 1}/$count',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: Color(0xFF8A8A8A),
-                    ),
+                    style: GalleryPreviewText.secondary,
                   ),
                 ],
               ),
@@ -1192,7 +1374,7 @@ class _VideoTopBar extends StatelessWidget {
               icon: Icon(
                 locked ? Icons.lock : Icons.lock_outline,
                 size: 22,
-                color: const Color(0xFF1A1A1A),
+                color: GalleryPreviewColors.textPrimary,
               ),
             ),
           ],
@@ -1550,19 +1732,19 @@ class _RemotePhotoViewerState extends State<_RemotePhotoViewer> {
   Widget build(BuildContext context) {
     if (_loading) {
       return Container(
-        color: Colors.black,
+        color: Colors.white,
         child: const Center(
             child: CircularProgressIndicator(
-          color: Colors.white,
+          color: GalleryPreviewColors.accent,
           strokeWidth: 2,
         )),
       );
     }
     if (_imageData == null) {
       return Container(
-        color: Colors.black,
+        color: Colors.white,
         child: const Icon(Icons.broken_image,
-            size: 64, color: Color(0x1FFFFFFF)),
+            size: 64, color: GalleryPreviewColors.textTertiary),
       );
     }
     return Image.memory(
@@ -1570,32 +1752,41 @@ class _RemotePhotoViewerState extends State<_RemotePhotoViewer> {
       fit: BoxFit.contain,
       cacheWidth: widget.maxDecodeWidth,
       errorBuilder: (_, __, ___) => Container(
-        color: Colors.black,
+        color: Colors.white,
         child: const Icon(Icons.broken_image,
-            size: 64, color: Color(0x1FFFFFFF)),
+            size: 64, color: GalleryPreviewColors.textTertiary),
       ),
     );
   }
 }
 
-/// 照片详情页：对齐小米相册「详情」——整页、返回 + 居中标题，标签/值分行排布。
-class _PhotoDetailScreen extends StatefulWidget {
+/// 详情内容：拍摄时间 / 文件信息 / 拍摄参数 / 路径 / 地点（复用照片与视频弹层）。
+class _DetailsContent extends ConsumerStatefulWidget {
   final MediaItem photo;
+  final bool isRemote;
+  final String? serverId;
 
-  const _PhotoDetailScreen({required this.photo});
+  const _DetailsContent({
+    required this.photo,
+    required this.isRemote,
+    this.serverId,
+  });
 
   @override
-  State<_PhotoDetailScreen> createState() => _PhotoDetailScreenState();
+  ConsumerState<_DetailsContent> createState() => _DetailsContentState();
 }
 
-class _PhotoDetailScreenState extends State<_PhotoDetailScreen> {
+class _DetailsContentState extends ConsumerState<_DetailsContent> {
   Map<String, exif_pkg.IfdTag>? _exif;
-  bool _loading = true;
+  bool _loading = false;
 
   @override
   void initState() {
     super.initState();
-    _loadExif();
+    if (!widget.isRemote) {
+      _loading = true;
+      _loadExif();
+    }
   }
 
   Future<void> _loadExif() async {
@@ -1748,148 +1939,99 @@ class _PhotoDetailScreenState extends State<_PhotoDetailScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final palette = MiPixPalette.of(context);
-    final valueStyle = TextStyle(
-      fontSize: 14,
-      height: 1.55,
-      color: palette.textPrimary,
-    );
-    final subStyle = TextStyle(
-      fontSize: 13.5,
-      height: 1.55,
-      color: palette.textSecondary,
-    );
-    final params = _cameraParams();
-    final location = _location();
+    final photo = widget.photo;
+    final params = widget.isRemote ? null : _cameraParams();
+    final location = widget.isRemote ? null : _location();
+    final fileValue = '${photo.name}\n${_formatSize(photo.size)}  '
+        '${photo.width}×${photo.height}px';
+    final pathValue = widget.isRemote ? photo.path : _displayPath();
+    String? serverLabel;
+    if (widget.isRemote) {
+      final servers =
+          ref.watch(smbServersProvider).valueOrNull ?? const <SmbConfig>[];
+      for (final s in servers) {
+        if (s.id == widget.serverId) {
+          serverLabel = '${s.name}\n${s.host}/${s.share}';
+          break;
+        }
+      }
+    }
 
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: MiPixTheme.overlayStyle(context),
-      child: Scaffold(
-        backgroundColor: palette.background,
-        appBar: AppBar(
-          backgroundColor: palette.background,
-          elevation: 0,
-          scrolledUnderElevation: 0,
-          centerTitle: true,
-          leading: IconButton(
-            icon: Icon(Icons.arrow_back, color: palette.textPrimary),
-            onPressed: () => Navigator.pop(context),
-          ),
-          title: Text(
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 10),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
             '详情',
             style: TextStyle(
-              fontSize: 18,
-              fontWeight: FontWeight.w600,
-              color: palette.textPrimary,
+              fontSize: 17,
+              fontWeight: FontWeight.w700,
+              color: GalleryPreviewColors.textPrimary,
             ),
           ),
-        ),
-        body: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
-          children: [
-            _DetailRow(
-              label: '拍摄时间',
-              value: Text(_shootingTime(), style: valueStyle),
-            ),
-            _DetailRow(
-              label: '文件信息',
-              value: Text.rich(
-                TextSpan(
-                  children: [
-                    TextSpan(text: widget.photo.name, style: valueStyle),
-                    TextSpan(
-                      text: '\n${_formatSize(widget.photo.size)}  '
-                          '${widget.photo.width}×${widget.photo.height}px',
-                      style: subStyle,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            if (params != null)
-              _DetailRow(
-                label: '拍摄参数',
-                value: Text(params, style: valueStyle),
-              ),
-            _DetailRow(
-              label: '文件路径',
-              value: Text(_displayPath(), style: valueStyle),
-            ),
-            if (location != null)
-              _DetailRow(
-                label: '拍摄地点',
-                value: Text(location, style: valueStyle),
-              ),
-            if (_loading)
-              const Padding(
-                padding: EdgeInsets.only(top: 24),
-                child: Center(
-                  child: SizedBox(
-                    width: 22,
-                    height: 22,
-                    child: CircularProgressIndicator(strokeWidth: 2),
+          const SizedBox(height: 8),
+          if (!widget.isRemote)
+            _DetailLine(label: '拍摄时间', value: _shootingTime()),
+          _DetailLine(label: '文件信息', value: fileValue),
+          if (params != null) _DetailLine(label: '拍摄参数', value: params),
+          _DetailLine(label: '文件路径', value: pathValue),
+          if (location != null) _DetailLine(label: '拍摄地点', value: location),
+          if (serverLabel != null)
+            _DetailLine(label: '服务器', value: serverLabel),
+          if (_loading)
+            const Padding(
+              padding: EdgeInsets.only(top: 10, bottom: 6),
+              child: Center(
+                child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: GalleryPreviewColors.accent,
                   ),
                 ),
               ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-/// 详情页的一行：左标签 + 右值（值可多行）。
-class _DetailRow extends StatelessWidget {
-  final String label;
-  final Widget value;
-
-  const _DetailRow({required this.label, required this.value});
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = MiPixPalette.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 14),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 88,
-            child: Text(
-              label,
-              style: TextStyle(
-                fontSize: 14,
-                height: 1.55,
-                color: palette.textSecondary,
-              ),
             ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(child: value),
         ],
       ),
     );
   }
 }
 
-/// 「更多」菜单项：纯文字、大间距（对齐小米相册）。
-class _MoreMenuItem extends StatelessWidget {
+/// 详情弹层的一行：左标签 + 右值（值可多行）。
+class _DetailLine extends StatelessWidget {
   final String label;
-  final VoidCallback onTap;
+  final String value;
 
-  const _MoreMenuItem({required this.label, required this.onTap});
+  const _DetailLine({required this.label, required this.value});
 
   @override
   Widget build(BuildContext context) {
-    final palette = MiPixPalette.of(context);
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 18),
-        child: Text(
-          label,
-          style: TextStyle(fontSize: 16, color: palette.textPrimary),
-        ),
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 76,
+            child: Text(label, style: GalleryPreviewText.secondary),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              value,
+              textAlign: TextAlign.right,
+              style: const TextStyle(
+                fontSize: 13.5,
+                height: 1.45,
+                fontWeight: FontWeight.w500,
+                color: GalleryPreviewColors.textPrimary,
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

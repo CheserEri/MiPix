@@ -14,12 +14,14 @@ class LocalMediaThumb extends StatefulWidget {
   final MediaItem item;
   final BoxFit fit;
   final int cacheWidth;
+  final bool showPlayIcon;
 
   const LocalMediaThumb({
     super.key,
     required this.item,
     this.fit = BoxFit.cover,
     this.cacheWidth = 400,
+    this.showPlayIcon = true,
   });
 
   @override
@@ -79,9 +81,11 @@ class _LocalMediaThumbState extends State<LocalMediaThumb> {
           )
         else
           _fallback(),
-        const Center(
-          child: Icon(Icons.play_circle_fill, color: Colors.white70, size: 36),
-        ),
+        if (widget.showPlayIcon)
+          const Center(
+            child: Icon(Icons.play_circle_fill,
+                color: Colors.white70, size: 36),
+          ),
       ],
     );
   }

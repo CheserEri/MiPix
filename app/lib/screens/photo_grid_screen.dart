@@ -14,9 +14,8 @@ import '../services/smb_service.dart';
 import '../services/video_thumbnail_service.dart';
 import '../services/download_service.dart';
 import '../services/local_storage_service.dart';
-import '../utils/mipix_theme.dart';
+import '../design_preview/preview_theme.dart';
 import '../widgets/animations.dart';
-import '../widgets/glass_container.dart';
 import '../widgets/local_media_thumb.dart';
 import 'photo_viewer_screen.dart';
 
@@ -60,12 +59,12 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
 
   final ScrollController _scrollController = ScrollController();
 
-  /// 4 列密排，与小米相册一致。
+  /// 4 列网格，与「照片」页保持一致。
   static const SliverGridDelegateWithFixedCrossAxisCount _gridDelegate =
       SliverGridDelegateWithFixedCrossAxisCount(
     crossAxisCount: 4,
-    crossAxisSpacing: 3,
-    mainAxisSpacing: 3,
+    crossAxisSpacing: 2,
+    mainAxisSpacing: 2,
   );
 
   @override
@@ -215,75 +214,157 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
     });
   }
 
-  void _notSupported(String name) {
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text('$name 暂不支持')));
+  void _showGridMenu() {
+    showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: GalleryPreviewColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const SizedBox(height: 8),
+            _SheetActionRow(
+              label: '选择',
+              onTap: () => Navigator.pop(ctx, 'select'),
+            ),
+            _SheetActionRow(
+              label: '刷新',
+              onTap: () => Navigator.pop(ctx, 'refresh'),
+            ),
+            const SizedBox(height: 10),
+          ],
+        ),
+      ),
+    ).then((v) {
+      if (!mounted || v == null) return;
+      if (v == 'select') {
+        setState(() => _multiSelect = true);
+      } else {
+        _refresh();
+      }
+    });
   }
 
   // ---------------------------------------------------------------------------
   // 顶栏
   // ---------------------------------------------------------------------------
 
-  PreferredSizeWidget _buildAppBar(MiPixPalette palette, bool multi) {
+  PreferredSizeWidget _buildHeader(bool multi) {
+    final topSafe = MediaQuery.of(context).padding.top;
+    final items = _allItems();
+    final allSelected = items.isNotEmpty && _selected.length == items.length;
+    final Widget left;
+    final String title;
+    final List<Widget> actions;
+
     if (multi) {
-      return AppBar(
-        backgroundColor: palette.background,
-        elevation: 0,
-        scrolledUnderElevation: 0,
-        centerTitle: true,
-        leading: IconButton(
-          icon: Icon(Icons.close, color: palette.textPrimary),
-          onPressed: _exitMultiSelect,
-        ),
-        title: Text(
-          '已选择 ${_selected.length} 项',
-          style: TextStyle(
-            fontSize: 18,
-            fontWeight: FontWeight.w600,
-            color: palette.textPrimary,
-          ),
-        ),
-        actions: [
-          IconButton(
-            icon: Icon(Icons.select_all, color: palette.textPrimary),
-            onPressed: _selectAll,
-            tooltip: '全选',
-          ),
-        ],
+      left = IconButton(
+        onPressed: _exitMultiSelect,
+        icon: const Icon(Icons.close_rounded,
+            size: 25, color: GalleryPreviewColors.textPrimary),
       );
+      title = '已选择 ${_selected.length} 项';
+      actions = [
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _selectAll,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Text(
+              allSelected ? '取消全选' : '全选',
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: GalleryPreviewColors.accent,
+              ),
+            ),
+          ),
+        ),
+      ];
+    } else {
+      left = IconButton(
+        onPressed: () => Navigator.pop(context),
+        icon: const Icon(Icons.arrow_back_ios_new_rounded,
+            size: 21, color: GalleryPreviewColors.textPrimary),
+      );
+      title = widget.albumName;
+      actions = widget.isSettingCover
+          ? const []
+          : [
+              IconButton(
+                onPressed: _showGridMenu,
+                icon: const Icon(Icons.more_vert_rounded,
+                    size: 24, color: GalleryPreviewColors.textPrimary),
+              ),
+            ];
     }
-    return AppBar(
-      backgroundColor: palette.background,
-      elevation: 0,
-      scrolledUnderElevation: 0,
-      centerTitle: true,
-      title: Text(
-        widget.albumName,
-        style: TextStyle(
-          fontSize: 18,
-          fontWeight: FontWeight.w600,
-          color: palette.textPrimary,
+
+    return PreferredSize(
+      preferredSize: Size.fromHeight(topSafe + 52),
+      child: ColoredBox(
+        color: GalleryPreviewColors.background,
+        child: Padding(
+          padding: EdgeInsets.only(top: topSafe),
+          child: SizedBox(
+            height: 52,
+            child: Row(
+              children: [
+                const SizedBox(width: 4),
+                left,
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w700,
+                      color: GalleryPreviewColors.textPrimary,
+                    ),
+                  ),
+                ),
+                ...actions,
+                const SizedBox(width: 4),
+              ],
+            ),
+          ),
         ),
       ),
-      iconTheme: IconThemeData(color: palette.textPrimary),
-      actions: widget.isSettingCover
-          ? null
-          : [
-              PopupMenuButton<String>(
-                icon: Icon(Icons.more_vert, color: palette.textPrimary),
-                onSelected: (v) {
-                  if (v == 'select') {
-                    setState(() => _multiSelect = true);
-                  } else {
-                    _refresh();
-                  }
-                },
-                itemBuilder: (_) => const [
-                  PopupMenuItem(value: 'select', child: Text('选择')),
-                  PopupMenuItem(value: 'refresh', child: Text('刷新')),
-                ],
+    );
+  }
+
+  Widget _emptyState() {
+    return const Center(
+      child: Padding(
+        padding: EdgeInsets.symmetric(horizontal: 32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.photo_library_outlined,
+                size: 56, color: GalleryPreviewColors.textTertiary),
+            SizedBox(height: 14),
+            Text(
+              '暂无照片',
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w600,
+                color: GalleryPreviewColors.textPrimary,
               ),
-            ],
+            ),
+            SizedBox(height: 8),
+            Text(
+              '该相册里还没有可显示的内容',
+              textAlign: TextAlign.center,
+              style: GalleryPreviewText.secondary,
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -340,32 +421,35 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
   }
 
   Widget _buildLocalGrid() {
-    final palette = MiPixPalette.of(context);
     final itemsAsync = ref.watch(albumItemsProvider(widget.albumId));
     final uploading = ref.watch(uploadingPathsProvider);
     final coverMode = widget.isSettingCover;
     final multi = _multiSelect && !coverMode;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: MiPixTheme.overlayStyle(context),
+      value: _gridOverlayStyle,
       child: Scaffold(
-        backgroundColor: palette.background,
-        appBar: _buildAppBar(palette, multi),
+        backgroundColor: GalleryPreviewColors.background,
+        appBar: _buildHeader(multi),
         body: itemsAsync.when(
-          loading: () => Center(
-            child: CircularProgressIndicator(color: palette.accent),
+          loading: () => const Center(
+            child: CircularProgressIndicator(
+              color: GalleryPreviewColors.accent,
+            ),
           ),
           error: (err, _) => Center(
-            child: Text('加载失败: $err',
-                style: TextStyle(color: palette.textSecondary)),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: Text(
+                '加载失败: $err',
+                textAlign: TextAlign.center,
+                style: GalleryPreviewText.secondary,
+              ),
+            ),
           ),
           data: (items) {
             if (items.isEmpty) {
-              return const EmptyStateWidget(
-                icon: Icons.photo_library_outlined,
-                title: '暂无照片',
-                subtitle: '该相册里还没有可显示的内容',
-              );
+              return _emptyState();
             }
             // 首屏不足一屏时自动补下一页，否则没有滚动事件可触发加载更多。
             WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -443,16 +527,16 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
                   ),
                 ],
                 if (_loadingMoreLocal)
-                  SliverToBoxAdapter(
+                  const SliverToBoxAdapter(
                     child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      padding: EdgeInsets.symmetric(vertical: 16),
                       child: Center(
                         child: SizedBox(
                           width: 22,
                           height: 22,
                           child: CircularProgressIndicator(
                             strokeWidth: 2,
-                            color: palette.accent,
+                            color: GalleryPreviewColors.accent,
                           ),
                         ),
                       ),
@@ -466,53 +550,51 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
         bottomSheet: multi && _selected.isNotEmpty
             ? _SelectionActionBar(
                 actions: [
-                  _SelectionAction(Icons.ios_share, '发送', _shareSelected),
+                  _SelectionAction(Icons.ios_share_outlined, '发送', _shareSelected),
                   _SelectionAction(
-                      Icons.auto_awesome, '创作', () => _notSupported('创作')),
-                  _SelectionAction(Icons.add_box_outlined, '添加到',
-                      () => _notSupported('添加到')),
-                  _SelectionAction(Icons.delete_outline, '删除', _deleteSelected),
+                      Icons.delete_outline_rounded, '删除', _deleteSelected),
                 ],
               )
             : null,
         floatingActionButton: coverMode && _selectedPhotoName != null
-            ? _buildCoverFab(palette)
+            ? _buildCoverFab()
             : null,
       ),
     );
   }
 
   Widget _buildRemoteGrid() {
-    final palette = MiPixPalette.of(context);
     final path = ref.watch(smbCurrentPathProvider);
     final pagedAsync =
         ref.watch(smbItemsPagedProvider((serverId: widget.albumId, path: path)));
     final multi = _multiSelect;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: MiPixTheme.overlayStyle(context),
+      value: _gridOverlayStyle,
       child: Scaffold(
-        backgroundColor: palette.background,
-        appBar: _buildAppBar(palette, multi),
+        backgroundColor: GalleryPreviewColors.background,
+        appBar: _buildHeader(multi),
         body: pagedAsync.when(
           loading: () {
             final progress = ref.watch(
               smbScanProgressProvider((serverId: widget.albumId, path: path)),
             );
-            return _buildScanProgress(palette, progress);
+            return _buildScanProgress(progress);
           },
           error: (err, _) => Center(
-            child: Text('加载失败: $err',
-                style: TextStyle(color: palette.textSecondary)),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: Text(
+                '加载失败: $err',
+                textAlign: TextAlign.center,
+                style: GalleryPreviewText.secondary,
+              ),
+            ),
           ),
           data: (page) {
             final items = page.items;
             if (items.isEmpty) {
-              return const EmptyStateWidget(
-                icon: Icons.photo_library_outlined,
-                title: '暂无照片',
-                subtitle: '该相册里还没有可显示的内容',
-              );
+              return _emptyState();
             }
             final grouped = _groupByDate(items);
             return NotificationListener<ScrollNotification>(
@@ -567,12 +649,12 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
                     ),
                   ],
                   if (page.hasMore)
-                    SliverToBoxAdapter(
+                    const SliverToBoxAdapter(
                       child: Padding(
-                        padding: const EdgeInsets.all(16),
+                        padding: EdgeInsets.all(16),
                         child: Center(
                           child: CircularProgressIndicator(
-                            color: palette.accent,
+                            color: GalleryPreviewColors.accent,
                             strokeWidth: 2,
                           ),
                         ),
@@ -692,8 +774,7 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
     required VoidCallback onTap,
     VoidCallback? onLongPress,
   }) {
-    final palette = MiPixPalette.of(context);
-    return BounceTap(
+    return GestureDetector(
       onTap: onTap,
       onLongPress: onLongPress,
       child: RepaintBoundary(
@@ -703,60 +784,69 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
             if (isRemote)
               _RemoteImage(serverId: widget.albumId, item: item)
             else
-              LocalMediaThumb(item: item),
+              LocalMediaThumb(item: item, showPlayIcon: false),
+            if (item.isVideo)
+              Positioned(
+                left: 5,
+                bottom: 5,
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(3, 1, 5, 1),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.42),
+                    borderRadius: BorderRadius.circular(9),
+                  ),
+                  child: const Icon(Icons.play_arrow_rounded,
+                      size: 14, color: Colors.white),
+                ),
+              ),
             // 设封面场景：选中瓦片加蓝色描边。
             if (coverBorder && selected)
               Positioned.fill(
                 child: IgnorePointer(
                   child: DecoratedBox(
                     decoration: BoxDecoration(
-                      border: Border.all(color: palette.accent, width: 3),
+                      border: Border.all(
+                          color: GalleryPreviewColors.accent, width: 3),
                     ),
                   ),
                 ),
               ),
-            if (badge != null) Positioned(right: 3, bottom: 3, child: badge),
-            if (multiSelect) _selectionOverlay(selected, palette),
+            if (badge != null) Positioned(right: 4, top: 4, child: badge),
+            if (multiSelect) _selectionOverlay(selected),
           ],
         ),
       ),
     );
   }
 
-  Widget _selectionOverlay(bool selected, MiPixPalette palette) {
+  Widget _selectionOverlay(bool selected) {
     return Positioned.fill(
       child: IgnorePointer(
         child: Stack(
           children: [
             if (selected)
               Positioned.fill(
-                child: Container(color: Colors.black.withValues(alpha: 0.32)),
+                child: Container(color: Colors.black.withValues(alpha: 0.24)),
               ),
             Positioned(
-              right: 5,
-              bottom: 5,
-              child: selected
-                  ? Container(
-                      width: 22,
-                      height: 22,
-                      decoration: BoxDecoration(
-                        color: palette.accent,
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(Icons.check,
-                          size: 15, color: Colors.white),
-                    )
-                  : Container(
-                      width: 22,
-                      height: 22,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.9),
-                          width: 1.6,
-                        ),
-                      ),
-                    ),
+              right: 6,
+              bottom: 6,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 150),
+                width: 24,
+                height: 24,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: selected
+                      ? GalleryPreviewColors.accent
+                      : Colors.black.withValues(alpha: 0.18),
+                  border: Border.all(color: Colors.white, width: 2.2),
+                ),
+                child: selected
+                    ? const Icon(Icons.check_rounded,
+                        size: 15, color: Colors.white)
+                    : null,
+              ),
             ),
           ],
         ),
@@ -765,18 +855,23 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
   }
 
   Widget _uploadBadge() => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
         decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.45),
-          borderRadius: BorderRadius.circular(6),
+          color: Colors.black.withValues(alpha: 0.42),
+          borderRadius: BorderRadius.circular(8),
         ),
         child: const Text(
           '上传中',
-          style: TextStyle(fontSize: 10, height: 1.1, color: Colors.white),
+          style: TextStyle(
+            fontSize: 10,
+            fontWeight: FontWeight.w500,
+            height: 1.1,
+            color: Colors.white,
+          ),
         ),
       );
 
-  Widget _buildCoverFab(MiPixPalette palette) {
+  Widget _buildCoverFab() {
     return FloatingActionButton.extended(
       onPressed: () async {
         if (widget.albumPath == null) return;
@@ -796,14 +891,16 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
         } catch (e) {
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text('设置失败: $e'), backgroundColor: Colors.red),
+              SnackBar(content: Text('设置失败: $e')),
             );
           }
         }
       },
-      icon: const Icon(Icons.check),
-      label: const Text('设为封面'),
-      backgroundColor: palette.accent,
+      backgroundColor: GalleryPreviewColors.accent,
+      foregroundColor: Colors.white,
+      icon: const Icon(Icons.check_rounded),
+      label: const Text('设为封面',
+          style: TextStyle(fontWeight: FontWeight.w600)),
     );
   }
 
@@ -838,7 +935,7 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
 
   /// 远程相册首次进入需全量探测 EXIF 拍摄时间（大相册耗时较久），
   /// 用带百分比的进度条替代单纯转圈，让用户明确知道还要等多久。
-  Widget _buildScanProgress(MiPixPalette palette, SmbScanProgress progress) {
+  Widget _buildScanProgress(SmbScanProgress progress) {
     final hasTotal = progress.total > 0;
     final percent = (progress.fraction * 100).round();
     return Center(
@@ -849,10 +946,10 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
           children: [
             Text(
               hasTotal ? '正在读取拍摄时间' : '正在加载',
-              style: TextStyle(
+              style: const TextStyle(
                 fontSize: 15,
-                fontWeight: FontWeight.w500,
-                color: palette.textPrimary,
+                fontWeight: FontWeight.w600,
+                color: GalleryPreviewColors.textPrimary,
               ),
             ),
             const SizedBox(height: 16),
@@ -861,17 +958,47 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
               child: LinearProgressIndicator(
                 value: hasTotal ? progress.fraction : null,
                 minHeight: 6,
-                backgroundColor: palette.fill,
-                valueColor: AlwaysStoppedAnimation<Color>(palette.accent),
+                backgroundColor: GalleryPreviewColors.fill,
+                valueColor: const AlwaysStoppedAnimation<Color>(
+                    GalleryPreviewColors.accent),
               ),
             ),
             const SizedBox(height: 12),
             Text(
               hasTotal ? '$percent%  ·  ${progress.done}/${progress.total}' : '',
-              style: TextStyle(fontSize: 13, color: palette.textSecondary),
+              style: GalleryPreviewText.secondary,
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+const SystemUiOverlayStyle _gridOverlayStyle = SystemUiOverlayStyle(
+  statusBarColor: Colors.transparent,
+  statusBarIconBrightness: Brightness.dark,
+  statusBarBrightness: Brightness.light,
+  systemNavigationBarColor: Colors.transparent,
+  systemNavigationBarIconBrightness: Brightness.dark,
+  systemNavigationBarDividerColor: Colors.transparent,
+  systemNavigationBarContrastEnforced: false,
+  systemStatusBarContrastEnforced: false,
+);
+
+class _SheetActionRow extends StatelessWidget {
+  final String label;
+  final VoidCallback onTap;
+
+  const _SheetActionRow({required this.label, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+        child: Text(label, style: GalleryPreviewText.rowTitle),
       ),
     );
   }
@@ -893,19 +1020,13 @@ class _GroupHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final palette = MiPixPalette.of(context);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 12, 8),
+      padding: const EdgeInsets.fromLTRB(20, 16, 16, 8),
       child: Row(
         children: [
           Text(
             text,
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w600,
-              color: palette.textPrimary,
-              height: 1.2,
-            ),
+            style: GalleryPreviewText.dateHeader,
           ),
           const Spacer(),
           if (multiSelect)
@@ -915,15 +1036,15 @@ class _GroupHeader extends StatelessWidget {
                 padding:
                     const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
                 decoration: BoxDecoration(
-                  color: palette.fill,
+                  color: GalleryPreviewColors.fill,
                   borderRadius: BorderRadius.circular(14),
                 ),
                 child: Text(
                   allSelected ? '取消' : '全选',
-                  style: TextStyle(
+                  style: const TextStyle(
                     fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                    color: palette.textSecondary,
+                    fontWeight: FontWeight.w600,
+                    color: GalleryPreviewColors.accent,
                   ),
                 ),
               ),
@@ -951,11 +1072,10 @@ class _SelectionActionBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final palette = MiPixPalette.of(context);
     return Container(
-      decoration: BoxDecoration(
-        color: palette.background,
-        border: Border(top: BorderSide(color: palette.divider)),
+      decoration: const BoxDecoration(
+        color: GalleryPreviewColors.surface,
+        border: Border(top: BorderSide(color: GalleryPreviewColors.divider)),
       ),
       child: SafeArea(
         top: false,
@@ -970,18 +1090,18 @@ class _SelectionActionBar extends StatelessWidget {
                   onTap: action.onTap,
                   child: Padding(
                     padding:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                        const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Icon(action.icon, size: 24, color: palette.textPrimary),
-                        const SizedBox(height: 6),
+                        Icon(action.icon,
+                            size: 25,
+                            color: GalleryPreviewColors.textPrimary),
+                        const SizedBox(height: 4),
                         Text(
                           action.label,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w500,
-                            color: palette.textSecondary,
+                          style: GalleryPreviewText.glassLabel.copyWith(
+                            color: GalleryPreviewColors.textPrimary,
                           ),
                         ),
                       ],
@@ -1112,17 +1232,17 @@ class _RemoteImageState extends State<_RemoteImage> {
 
   @override
   Widget build(BuildContext context) {
-    final palette = MiPixPalette.of(context);
     if (_isVideo) {
       if (_loading) {
         return Container(
-          color: palette.fill,
+          color: GalleryPreviewColors.fill,
           child: Center(
             child: SizedBox(
               width: 18,
               height: 18,
               child: CircularProgressIndicator(
-                color: palette.textSecondary.withValues(alpha: 0.5),
+                color: GalleryPreviewColors.textSecondary
+                    .withValues(alpha: 0.5),
                 strokeWidth: 1.6,
               ),
             ),
@@ -1132,49 +1252,42 @@ class _RemoteImageState extends State<_RemoteImage> {
       final thumb = _imageData;
       if (thumb == null) {
         return Container(
-          color: palette.fill,
+          color: GalleryPreviewColors.fill,
           alignment: Alignment.center,
           child: Icon(
-            Icons.play_circle_outline,
+            Icons.play_circle_outline_rounded,
             size: 36,
-            color: palette.textSecondary.withValues(alpha: 0.7),
+            color: GalleryPreviewColors.textSecondary.withValues(alpha: 0.7),
           ),
         );
       }
-      // 与本地视频瓦片一致：封面 + 居中播放角标。
-      return Stack(
-        fit: StackFit.expand,
-        children: [
-          Image.memory(
-            thumb,
-            fit: BoxFit.cover,
-            cacheWidth: 256,
-            errorBuilder: (_, __, ___) => Container(
-              color: palette.fill,
-              child: Icon(Icons.videocam,
-                  color: palette.textSecondary.withValues(alpha: 0.6)),
-            ),
-          ),
-          const Center(
-            child: Icon(Icons.play_circle_fill,
-                color: Colors.white70, size: 36),
-          ),
-        ],
+      return Image.memory(
+        thumb,
+        fit: BoxFit.cover,
+        cacheWidth: 256,
+        errorBuilder: (_, __, ___) => Container(
+          color: GalleryPreviewColors.fill,
+          child: Icon(Icons.videocam_outlined,
+              color: GalleryPreviewColors.textSecondary.withValues(alpha: 0.6)),
+        ),
       );
     }
     if (_loading) {
       return Container(
-        color: palette.fill,
-        child: Center(
-          child: CircularProgressIndicator(color: palette.accent, strokeWidth: 2),
+        color: GalleryPreviewColors.fill,
+        child: const Center(
+          child: CircularProgressIndicator(
+            color: GalleryPreviewColors.accent,
+            strokeWidth: 2,
+          ),
         ),
       );
     }
     if (_imageData == null) {
       return Container(
-        color: palette.fill,
-        child: Icon(Icons.broken_image,
-            color: palette.textSecondary.withValues(alpha: 0.6)),
+        color: GalleryPreviewColors.fill,
+        child: Icon(Icons.broken_image_outlined,
+            color: GalleryPreviewColors.textSecondary.withValues(alpha: 0.6)),
       );
     }
     return Image.memory(
@@ -1182,9 +1295,9 @@ class _RemoteImageState extends State<_RemoteImage> {
       fit: BoxFit.cover,
       cacheWidth: 256,
       errorBuilder: (_, __, ___) => Container(
-        color: palette.fill,
-        child: Icon(Icons.broken_image,
-            color: palette.textSecondary.withValues(alpha: 0.6)),
+        color: GalleryPreviewColors.fill,
+        child: Icon(Icons.broken_image_outlined,
+            color: GalleryPreviewColors.textSecondary.withValues(alpha: 0.6)),
       ),
     );
   }

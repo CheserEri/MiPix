@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import '../models/models.dart';
 import '../services/smb_service.dart';
 import '../utils/smb_form_logic.dart';
-import '../utils/mipix_theme.dart';
+import '../design_preview/preview_theme.dart';
 
 Future<void> showSmbServerDialog(
   BuildContext context, {
@@ -84,17 +84,16 @@ class _SmbServerDialogState extends State<_SmbServerDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final palette = MiPixPalette.of(context);
     final isEditing = widget.initial != null;
     final draft = _draft;
     final canSave = SmbFormLogic.canSave(draft) && !_submitting;
 
     return AlertDialog(
-      backgroundColor: palette.surface,
+      backgroundColor: GalleryPreviewColors.surface,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
       title: Text(
         isEditing ? '编辑 SMB 服务器' : '添加 SMB 服务器',
-        style: TextStyle(color: palette.textPrimary),
+        style: TextStyle(color: GalleryPreviewColors.textPrimary),
       ),
       content: SizedBox(
         width: 420,
@@ -149,7 +148,7 @@ class _SmbServerDialogState extends State<_SmbServerDialog> {
                 alignment: Alignment.centerLeft,
                 child: Text(
                   'eg: storage/photos (no \'/\' or \'\\\' at the start)',
-                  style: TextStyle(color: palette.textSecondary, fontSize: 11),
+                  style: TextStyle(color: GalleryPreviewColors.textSecondary, fontSize: 11),
                 ),
               ),
             ],
@@ -160,8 +159,8 @@ class _SmbServerDialogState extends State<_SmbServerDialog> {
         OutlinedButton(
           onPressed: _testingConnection || _submitting ? null : _testConnection,
           style: OutlinedButton.styleFrom(
-            foregroundColor: palette.accent,
-            side: BorderSide(color: palette.divider),
+            foregroundColor: GalleryPreviewColors.accent,
+            side: BorderSide(color: GalleryPreviewColors.divider),
           ),
           child: _testingConnection
               ? const SizedBox(
@@ -173,7 +172,7 @@ class _SmbServerDialogState extends State<_SmbServerDialog> {
         ),
         FilledButton(
           style: FilledButton.styleFrom(
-            backgroundColor: palette.accent,
+            backgroundColor: GalleryPreviewColors.accent,
             foregroundColor: Colors.white,
           ),
           onPressed: canSave ? _submit : null,
@@ -230,7 +229,7 @@ class _SmbServerDialogState extends State<_SmbServerDialog> {
       final selected = await showDialog<String>(
         context: context,
         builder: (ctx) => AlertDialog(
-          backgroundColor: MiPixPalette.of(context).surface,
+          backgroundColor: GalleryPreviewColors.surface,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
           title: const Text('Select share'),
           content: SizedBox(
@@ -377,15 +376,15 @@ class _SmbServerDialogState extends State<_SmbServerDialog> {
         controller: controller,
         obscureText: obscure,
         keyboardType: keyboard,
-        style: TextStyle(color: MiPixPalette.of(context).textPrimary),
+        style: TextStyle(color: GalleryPreviewColors.textPrimary),
         decoration: InputDecoration(
           labelText: label,
           hintText: hint,
           suffixIcon: suffixIcon,
-          labelStyle: TextStyle(color: MiPixPalette.of(context).textSecondary),
-          hintStyle: TextStyle(color: MiPixPalette.of(context).textSecondary),
+          labelStyle: TextStyle(color: GalleryPreviewColors.textSecondary),
+          hintStyle: TextStyle(color: GalleryPreviewColors.textSecondary),
           filled: true,
-          fillColor: MiPixPalette.of(context).fill,
+          fillColor: GalleryPreviewColors.fill,
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(14),
             borderSide: BorderSide.none,
@@ -400,7 +399,7 @@ class _SmbServerDialogState extends State<_SmbServerDialog> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
-        backgroundColor: isError ? const Color(0xFFF87171) : const Color(0xFF34D399),
+        backgroundColor: isError ? GalleryPreviewColors.statusDanger : GalleryPreviewColors.statusSuccess,
       ),
     );
   }
@@ -436,7 +435,7 @@ class _RootPathDialogState extends State<_RootPathDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      backgroundColor: MiPixPalette.of(context).surface,
+      backgroundColor: GalleryPreviewColors.surface,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(28)),
       title: const Text('Select root path'),
       content: SizedBox(

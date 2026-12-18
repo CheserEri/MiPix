@@ -1,19 +1,26 @@
+import 'dart:async';
+
+import 'package:fluid_glass/fluid_glass.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import '../design_preview/gallery_preview_screen.dart';
+
+import '../design_preview/glass_kit.dart';
+import '../design_preview/preview_menus.dart';
+import '../design_preview/preview_theme.dart';
+import '../models/models.dart';
 import '../providers/album_provider.dart';
+import '../providers/app_provider.dart';
 import '../providers/photo_provider.dart';
 import '../providers/smb_provider.dart';
 import '../providers/transfer_provider.dart';
-import '../utils/mipix_theme.dart';
 import '../widgets/animations.dart';
 import 'albums_screen.dart';
 import 'photos_screen.dart';
 import 'settings_screen.dart';
 import 'transfers_screen.dart';
 
-/// 与小米相册一致：顶部标签栏 + 支持左右滑动切换页面。
+/// 主界面：新版液态玻璃 UI（底部胶囊导航 + 玻璃弹出菜单 + 玻璃备份弹层）。
 class MainScreen extends ConsumerStatefulWidget {
   const MainScreen({super.key});
 
@@ -21,176 +28,478 @@ class MainScreen extends ConsumerStatefulWidget {
   ConsumerState<MainScreen> createState() => _MainScreenState();
 }
 
-class _MainScreenState extends ConsumerState<MainScreen>
-    with SingleTickerProviderStateMixin {
-  static const _tabCount = 3;
+class _MainScreenState extends ConsumerState<MainScreen> {
+  final LayerBackdrop _backdrop = LayerBackdrop();
 
-  late final TabController _tabController;
+  /// 0 = 照片，1 = 相册，2 = 传输。
+  int _tab = 0;
 
-  final _screens = const [
-    PhotosScreen(),
-    AlbumsScreen(),
-    TransfersScreen(),
-  ];
+  bool _menuOpen = false;
+  bool _selectMode = false;
+  bool _backupSheetOpen = false;
+  bool _backingUp = false;
+  final Set<String> _selected = <String>{};
 
   /// 已核对（或已发起核对）的服务器，避免「启动」与「切换」两条路径重复触发。
   String? _reconciledServerId;
 
-  /// 用当前服务器的远端实际内容核对「已备份」记录（启动 / 切服务器时调用）。
   void _reconcileCurrent() {
     final serverId = ref.read(effectiveServerIdProvider);
     if (serverId == null || serverId == _reconciledServerId) return;
     _reconciledServerId = serverId;
-    // 不 await：后台核对，失败由方法内部静默处理，不阻塞界面。
     ref.read(transfersProvider.notifier).reconcileWithServer(serverId);
   }
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: _tabCount, vsync: this);
-    // 滑动切换时同步顶栏配色与状态栏图标明暗。
-    _tabController.addListener(_onTabChanged);
-    // 打开软件即核对一次。当前服务器是异步从磁盘载入的，可能晚于首帧：
-    // 这里先试一次（已载入则命中），未载入时由 build 中的 listen 兜底。
+    unawaited(FluidGlass.ensureInitialized());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _reconcileCurrent();
     });
   }
 
-  void _onTabChanged() {
-    if (mounted) setState(() {});
-  }
-
   @override
   void dispose() {
-    _tabController.removeListener(_onTabChanged);
-    _tabController.dispose();
+    _backdrop.dispose();
     super.dispose();
+  }
+
+  void _enterSelect(String id) {
+    setState(() {
+      _selectMode = true;
+      _menuOpen = false;
+      _backupSheetOpen = false;
+      _selected
+        ..clear()
+        ..add(id);
+    });
+  }
+
+  void _toggleSelect(String id) {
+    setState(() {
+      if (_selected.contains(id)) {
+        _selected.remove(id);
+      } else {
+        _selected.add(id);
+      }
+      if (_selected.isEmpty) {
+        _selectMode = false;
+        _backupSheetOpen = false;
+      }
+    });
+  }
+
+  void _exitSelect() {
+    setState(() {
+      _selectMode = false;
+      _backupSheetOpen = false;
+      _backingUp = false;
+      _selected.clear();
+    });
+  }
+
+  void _toggleSelectAll() {
+    final photos = ref.read(localPhotosProvider).valueOrNull ?? const [];
+    if (photos.isEmpty) return;
+    final allIds = photos.map((p) => p.id).toSet();
+    final allSelected = _selected.length == allIds.length &&
+        allIds.every(_selected.contains);
+    setState(() {
+      if (allSelected) {
+        _selected.clear();
+        _selectMode = false;
+        _backupSheetOpen = false;
+      } else {
+        _selected
+          ..clear()
+          ..addAll(allIds);
+      }
+    });
+  }
+
+  void _openBackupSheet() {
+    if (_selected.isEmpty) return;
+    final servers = ref.read(smbServersProvider).valueOrNull ?? const [];
+    if (servers.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先添加 SMB 服务器')),
+      );
+      return;
+    }
+    setState(() => _backupSheetOpen = true);
+  }
+
+  String _backupResultMessage(BackupResult result) {
+    if (result.allAlreadyBackedUp) {
+      return '所选照片均已在服务器上，无需重复备份（${result.skippedCount} 项）';
+    }
+    if (result.successCount == 0 &&
+        result.failedCount == 0 &&
+        result.conflictSkippedCount > 0) {
+      return '${result.conflictSkippedCount} 项同名冲突未备份（详见传输列表）';
+    }
+    if (result.successCount == 0 && result.failedCount == 0) {
+      return '所选照片均在上传中，已跳过';
+    }
+    if (result.allSucceeded) {
+      return [
+        '已加入备份队列 ${result.successCount} 项',
+        if (result.skippedCount > 0) '${result.skippedCount} 项已备份跳过',
+        if (result.conflictSkippedCount > 0)
+          '${result.conflictSkippedCount} 项冲突未备份',
+      ].join('，');
+    }
+    if (result.allFailed) {
+      return '备份失败，请检查 SMB 配置或后端连接';
+    }
+    return '部分备份已加入队列：${[
+      '成功 ${result.successCount}',
+      '失败 ${result.failedCount}',
+      if (result.skippedCount > 0) '跳过 ${result.skippedCount}',
+      if (result.conflictSkippedCount > 0)
+        '冲突未备份 ${result.conflictSkippedCount}',
+    ].join('，')}';
+  }
+
+  Future<void> _startBackup(String serverName) async {
+    if (_backingUp) return;
+    final servers = ref.read(smbServersProvider).valueOrNull ?? const [];
+    if (servers.isEmpty) {
+      setState(() => _backupSheetOpen = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先添加 SMB 服务器')),
+      );
+      return;
+    }
+    final server = servers.firstWhere(
+      (s) => s.name == serverName,
+      orElse: () => servers.first,
+    );
+    final photos = ref.read(localPhotosProvider).valueOrNull ?? const [];
+    final paths = photos
+        .where((p) => _selected.contains(p.id) && p.path.isNotEmpty)
+        .map((p) => p.path)
+        .toList();
+    if (paths.isEmpty) {
+      setState(() => _backupSheetOpen = false);
+      return;
+    }
+    setState(() => _backingUp = true);
+    try {
+      final result = await ref
+          .read(transfersProvider.notifier)
+          .backupPhotos(server.id, paths);
+      unawaited(ref.read(defaultServerProvider.notifier).select(server.id));
+      if (!mounted) return;
+      setState(() {
+        _backingUp = false;
+        _backupSheetOpen = false;
+        _selectMode = false;
+        _selected.clear();
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(_backupResultMessage(result))),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _backingUp = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('备份失败: $e')),
+      );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    // 启动系统媒体库变更监听：截图 / 拍照 / 下载图片后，照片与相册会自动刷新，
-    // 无需重开应用或手动刷新。
     ref.watch(mediaWatcherProvider);
-    // 切换服务器时立即对新服务器核对一次备份状态。
     ref.listen(effectiveServerIdProvider, (prev, next) {
       if (next != null && next != prev) _reconcileCurrent();
     });
-    // 「传输」标签展示待备份数量（本地尚未备份的照片数），而非瞬时在传任务数。
-    final pendingCount = ref.watch(unsyncedCountProvider);
-    // 与小米相册一致：所有主页面统一使用色板配色，随主题明暗切换。
-    final palette = MiPixPalette.of(context);
-    final background = palette.background;
-    final foreground = palette.textPrimary;
 
-    final labels = <String>[
-      '照片',
-      '相册',
-      pendingCount > 0 ? '传输 $pendingCount' : '传输',
-    ];
+    final pendingCount = ref.watch(unsyncedCountProvider);
+    final servers =
+        ref.watch(smbServersProvider).valueOrNull ?? const <SmbConfig>[];
+    final activeServerId = ref.watch(effectiveServerIdProvider);
+    final activeServer = servers.isEmpty
+        ? null
+        : servers.firstWhere(
+            (s) => s.id == activeServerId,
+            orElse: () => servers.first,
+          );
+    final photos = ref.watch(localPhotosProvider).valueOrNull ?? const [];
+    final allLoadedSelected = photos.isNotEmpty &&
+        photos.length == _selected.length &&
+        photos.every((p) => _selected.contains(p.id));
+
+    final topSafe = MediaQuery.of(context).padding.top;
+    final bottomSafe = MediaQuery.of(context).padding.bottom;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: MiPixTheme.overlayStyle(context),
+      value: const SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: Brightness.dark,
+        statusBarBrightness: Brightness.light,
+        systemNavigationBarColor: Colors.transparent,
+        systemNavigationBarIconBrightness: Brightness.dark,
+        systemNavigationBarDividerColor: Colors.transparent,
+        systemNavigationBarContrastEnforced: false,
+        systemStatusBarContrastEnforced: false,
+      ),
       child: Scaffold(
-        backgroundColor: background,
-        appBar: PreferredSize(
-          preferredSize: const Size.fromHeight(kToolbarHeight),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 200),
-            color: background,
-            child: SafeArea(
-              bottom: false,
-              child: SizedBox(
-                height: kToolbarHeight,
-                // 仿小米相册：左侧搜索、标签组整体居中、右侧「⋮」。
-                child: Stack(
+        backgroundColor: GalleryPreviewColors.background,
+        body: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Positioned.fill(
+              child: BackdropLayer(
+                backdrop: _backdrop,
+                child: IndexedStack(
+                  index: _tab,
                   children: [
-                    Center(
-                      child: TabBar(
-                        controller: _tabController,
-                        isScrollable: true,
-                        tabAlignment: TabAlignment.center,
-                        indicatorColor: Colors.transparent,
-                        dividerColor: Colors.transparent,
-                        overlayColor: WidgetStateProperty.all(Colors.transparent),
-                        indicatorSize: TabBarIndicatorSize.label,
-                        labelPadding: const EdgeInsets.symmetric(horizontal: 16),
-                        labelColor: palette.accent,
-                        unselectedLabelColor: palette.textPrimary,
-                        labelStyle: const TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w700,
-                        ),
-                        unselectedLabelStyle: const TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w500,
-                        ),
-                        tabs: [
-                          for (final label in labels)
-                            Tab(height: kToolbarHeight, text: label),
-                        ],
-                      ),
+                    PhotosScreen(
+                      selectMode: _selectMode,
+                      selectedIds: _selected,
+                      onToggleSelect: _toggleSelect,
+                      onLongPressItem: _enterSelect,
                     ),
-                    Positioned(
-                      right: 2,
-                      top: 0,
-                      bottom: 0,
-                      child: _buildMoreMenu(foreground),
-                    ),
+                    const AlbumsScreen(),
+                    const TransfersScreen(),
                   ],
                 ),
               ),
             ),
-          ),
-        ),
-        body: TabBarView(
-          controller: _tabController,
-          children: _screens,
+
+            // 右上角工具按钮。
+            Positioned(
+              top: topSafe + 4,
+              right: 8,
+              child: Row(
+                children: _selectMode
+                    ? [
+                        GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: _toggleSelectAll,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 10),
+                            child: Text(
+                              allLoadedSelected ? '取消全选' : '全选',
+                              style: const TextStyle(
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.w600,
+                                color: GalleryPreviewColors.accent,
+                              ),
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          onPressed: _exitSelect,
+                          icon: const Icon(Icons.close_rounded,
+                              size: 26,
+                              color: GalleryPreviewColors.textPrimary),
+                        ),
+                      ]
+                    : [
+                        IconButton(
+                          onPressed: () =>
+                              setState(() => _menuOpen = !_menuOpen),
+                          icon: const Icon(Icons.more_vert_rounded,
+                              size: 25,
+                              color: GalleryPreviewColors.textPrimary),
+                        ),
+                      ],
+              ),
+            ),
+
+            // 更多菜单（液态玻璃）。
+            if (_menuOpen)
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => setState(() => _menuOpen = false),
+                  child: ColoredBox(
+                    color: Colors.transparent,
+                    child: Align(
+                      alignment: Alignment.topRight,
+                      child: Padding(
+                        padding: EdgeInsets.only(top: topSafe + 52, right: 12),
+                        child: AnimatedSwitcher(
+                          duration: const Duration(milliseconds: 180),
+                          switchInCurve: Curves.easeOutCubic,
+                          transitionBuilder: (child, animation) =>
+                              FadeTransition(
+                            opacity: animation,
+                            child: ScaleTransition(
+                              scale: Tween<double>(begin: 0.92, end: 1)
+                                  .animate(animation),
+                              alignment: Alignment.topRight,
+                              child: child,
+                            ),
+                          ),
+                          child: MoreOptionsMenu(
+                            key: const ValueKey('more'),
+                            backdrop: _backdrop,
+                            onClose: () => setState(() => _menuOpen = false),
+                            onSettings: () {
+                              setState(() => _menuOpen = false);
+                              Navigator.push(
+                                context,
+                                PageSlideTransition(
+                                    child: const SettingsScreen()),
+                              );
+                            },
+                            onRefreshPhotos: () {
+                              setState(() => _menuOpen = false);
+                              ref.read(localPhotosProvider.notifier).load();
+                            },
+                            onRefreshAlbums: () {
+                              setState(() => _menuOpen = false);
+                              ref.read(localLibraryProvider.notifier).load();
+                            },
+                            onRefreshSmb: () {
+                              setState(() => _menuOpen = false);
+                              ref.invalidate(allSmbAlbumsProvider);
+                              ref.invalidate(smbServersProvider);
+                            },
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+
+            // 底部玻璃导航 / 多选操作栏。
+            if (_selectMode)
+              Positioned(
+                left: 18,
+                right: 18,
+                bottom: 24 + bottomSafe,
+                child: GalleryGlassToolbar(
+                  backdrop: _backdrop,
+                  items: [
+                    (
+                      Icons.cloud_upload_outlined,
+                      '备份 ${_selected.length}',
+                      _openBackupSheet,
+                    ),
+                    (Icons.clear_all_rounded, '清除选择', _exitSelect),
+                  ],
+                ),
+              )
+            else
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 26 + bottomSafe,
+                child: Center(
+                  child: _buildBottomNav(
+                    pendingCount > 0 ? '传输 $pendingCount' : '传输',
+                  ),
+                ),
+              ),
+
+            // 备份弹层：选择 SMB 服务器。
+            if (_backupSheetOpen)
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _backingUp
+                      ? null
+                      : () => setState(() => _backupSheetOpen = false),
+                  child: ColoredBox(
+                    color: Colors.transparent,
+                    child: Align(
+                      alignment: Alignment.bottomCenter,
+                      child: Padding(
+                        padding: EdgeInsets.fromLTRB(16, 0, 16, 20 + bottomSafe),
+                        child: BackupSheet(
+                          backdrop: _backdrop,
+                          count: _selected.length,
+                          servers: [for (final s in servers) s.name],
+                          initialServer: activeServer?.name,
+                          busy: _backingUp,
+                          onStart: _startBackup,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     );
   }
 
-  /// 右上角的菜单（对应小米相册顶栏右侧的「⋮」）。
-  Widget _buildMoreMenu(Color foreground) {
-    return PopupMenuButton<String>(
-      icon: Icon(Icons.more_vert, color: foreground),
-      tooltip: '更多',
-      onSelected: (value) {
-        switch (value) {
-          case 'photos':
-            ref.read(localPhotosProvider.notifier).load();
-            break;
-          case 'albums':
-            ref.read(localLibraryProvider.notifier).load();
-            break;
-          case 'refresh_smb':
-            ref.invalidate(allSmbAlbumsProvider);
-            ref.invalidate(smbServersProvider);
-            break;
-          case 'settings':
-            Navigator.push(
-              context,
-              PageSlideTransition(child: const SettingsScreen()),
-            );
-            break;
-          case 'ui_preview':
-            Navigator.push(
-              context,
-              PageSlideTransition(child: const GalleryPreviewScreen()),
-            );
-            break;
-        }
-      },
-      itemBuilder: (_) => const [
-        PopupMenuItem(value: 'settings', child: Text('设置')),
-        PopupMenuItem(value: 'photos', child: Text('刷新照片')),
-        PopupMenuItem(value: 'albums', child: Text('刷新相册')),
-        PopupMenuItem(value: 'refresh_smb', child: Text('刷新 SMB')),
-        PopupMenuItem(value: 'ui_preview', child: Text('新版 UI 预览')),
-      ],
+  Widget _buildBottomNav(String transfersLabel) {
+    return GalleryGlassCapsule(
+      backdrop: _backdrop,
+      width: 321,
+      height: 64,
+      child: Stack(
+        children: [
+          AnimatedPositioned(
+            duration: const Duration(milliseconds: 240),
+            curve: Curves.easeOutCubic,
+            left: 3.5 + _tab * 107,
+            top: 7,
+            width: 100,
+            height: 50,
+            child: Container(
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.10),
+                borderRadius: BorderRadius.circular(25),
+              ),
+            ),
+          ),
+          Row(
+            children: [
+              _navTab(0, Icons.photo_outlined, '照片'),
+              _navTab(1, Icons.album_outlined, '相册'),
+              _navTab(2, Icons.sync_rounded, transfersLabel),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _navTab(int index, IconData icon, String label) {
+    final active = _tab == index;
+    return SizedBox(
+      width: 107,
+      height: 64,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => setState(() {
+          _tab = index;
+          _menuOpen = false;
+        }),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon,
+                size: 25,
+                color: GalleryPreviewColors.textPrimary
+                    .withValues(alpha: active ? 1 : 0.55)),
+            const SizedBox(height: 3),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: GalleryPreviewText.glassLabel.copyWith(
+                  color: GalleryPreviewColors.textPrimary
+                      .withValues(alpha: active ? 1 : 0.55),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

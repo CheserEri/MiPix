@@ -7,11 +7,22 @@ import 'preview_theme.dart';
 
 /// 「更多选项」菜单：设置 / 刷新照片 / 刷新相册 / 刷新 SMB。
 class MoreOptionsMenu extends StatelessWidget {
-  const MoreOptionsMenu(
-      {super.key, required this.backdrop, required this.onClose});
+  const MoreOptionsMenu({
+    super.key,
+    required this.backdrop,
+    required this.onClose,
+    this.onSettings,
+    this.onRefreshPhotos,
+    this.onRefreshAlbums,
+    this.onRefreshSmb,
+  });
 
   final LayerBackdrop backdrop;
   final VoidCallback onClose;
+  final VoidCallback? onSettings;
+  final VoidCallback? onRefreshPhotos;
+  final VoidCallback? onRefreshAlbums;
+  final VoidCallback? onRefreshSmb;
 
   @override
   Widget build(BuildContext context) {
@@ -19,10 +30,10 @@ class MoreOptionsMenu extends StatelessWidget {
       width: 200,
       backdrop: backdrop,
       children: [
-        _MenuRow(title: '设置', onTap: onClose),
-        _MenuRow(title: '刷新照片', onTap: onClose),
-        _MenuRow(title: '刷新相册', onTap: onClose),
-        _MenuRow(title: '刷新 SMB', onTap: onClose),
+        _MenuRow(title: '设置', onTap: onSettings ?? onClose),
+        _MenuRow(title: '刷新照片', onTap: onRefreshPhotos ?? onClose),
+        _MenuRow(title: '刷新相册', onTap: onRefreshAlbums ?? onClose),
+        _MenuRow(title: '刷新 SMB', onTap: onRefreshSmb ?? onClose),
       ],
     );
   }
@@ -33,12 +44,12 @@ class ViewerMoreMenu extends StatelessWidget {
   const ViewerMoreMenu({
     super.key,
     required this.backdrop,
-    required this.onBackupSmb,
+    this.onBackupSmb,
     required this.onDetails,
   });
 
   final LayerBackdrop backdrop;
-  final VoidCallback onBackupSmb;
+  final VoidCallback? onBackupSmb;
   final VoidCallback onDetails;
 
   @override
@@ -47,7 +58,8 @@ class ViewerMoreMenu extends StatelessWidget {
       width: 190,
       backdrop: backdrop,
       children: [
-        _MenuRow(title: '备份到 SMB', onTap: onBackupSmb),
+        if (onBackupSmb != null)
+          _MenuRow(title: '备份到 SMB', onTap: onBackupSmb!),
         _MenuRow(title: '详情', onTap: onDetails),
       ],
     );
@@ -61,18 +73,46 @@ class BackupSheet extends StatefulWidget {
     required this.backdrop,
     required this.count,
     required this.onStart,
+    this.servers,
+    this.initialServer,
+    this.busy = false,
   });
 
   final LayerBackdrop backdrop;
   final int count;
   final ValueChanged<String> onStart;
+  final List<String>? servers;
+  final String? initialServer;
+  final bool busy;
 
   @override
   State<BackupSheet> createState() => _BackupSheetState();
 }
 
 class _BackupSheetState extends State<BackupSheet> {
-  String _server = previewSmbServers.first;
+  late String _server;
+
+  List<String> get _servers => widget.servers ?? previewSmbServers;
+
+  @override
+  void initState() {
+    super.initState();
+    _server = _resolveInitial();
+  }
+
+  @override
+  void didUpdateWidget(covariant BackupSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_servers.contains(_server) && _servers.isNotEmpty) {
+      _server = _servers.first;
+    }
+  }
+
+  String _resolveInitial() {
+    final initial = widget.initialServer;
+    if (initial != null && _servers.contains(initial)) return initial;
+    return _servers.isEmpty ? '' : _servers.first;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -98,9 +138,12 @@ class _BackupSheetState extends State<BackupSheet> {
               spacing: 8,
               runSpacing: 8,
               children: [
-                for (final server in previewSmbServers)
+                for (final server in _servers)
                   GestureDetector(
-                    onTap: () => setState(() => _server = server),
+                    onTap: () {
+                      if (widget.busy) return;
+                      setState(() => _server = server);
+                    },
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 16, vertical: 9),
@@ -133,22 +176,34 @@ class _BackupSheetState extends State<BackupSheet> {
             Text('共 ${widget.count} 项', style: GalleryPreviewText.secondary),
             const SizedBox(height: 18),
             GestureDetector(
-              onTap: () => widget.onStart(_server),
+              onTap: widget.busy || _server.isEmpty
+                  ? null
+                  : () => widget.onStart(_server),
               child: Container(
                 height: 48,
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
-                  color: GalleryPreviewColors.accent,
+                  color: GalleryPreviewColors.accent
+                      .withValues(alpha: widget.busy ? 0.7 : 1),
                   borderRadius: BorderRadius.circular(24),
                 ),
-                child: const Text(
-                  '开始备份',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                    color: Colors.white,
-                  ),
-                ),
+                child: widget.busy
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Text(
+                        '开始备份',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white,
+                        ),
+                      ),
               ),
             ),
           ],

@@ -4,7 +4,7 @@ import '../models/models.dart';
 import '../services/smb_service.dart';
 import '../services/local_storage_service.dart';
 import '../services/video_thumbnail_service.dart';
-import '../utils/mipix_theme.dart';
+import '../design_preview/preview_theme.dart';
 
 /// SMB 远程图片加载Widget（用于显示 SMB 服务器上的图片封面）
 ///
@@ -105,14 +105,13 @@ class _SmbRemoteImageState extends State<SmbRemoteImage> {
 
   @override
   Widget build(BuildContext context) {
-    final palette = MiPixPalette.of(context);
     if (_loading) {
       return Container(
         width: widget.width,
         height: widget.height,
-        color: palette.fill,
+        color: GalleryPreviewColors.fill,
         child: Center(
-          child: CircularProgressIndicator(color: palette.accent, strokeWidth: 2),
+          child: CircularProgressIndicator(color: GalleryPreviewColors.accent, strokeWidth: 2),
         ),
       );
     }
@@ -120,9 +119,9 @@ class _SmbRemoteImageState extends State<SmbRemoteImage> {
       return Container(
         width: widget.width,
         height: widget.height,
-        color: palette.fill,
+        color: GalleryPreviewColors.fill,
         child: Icon(Icons.broken_image,
-            color: palette.textSecondary.withValues(alpha: 0.6)),
+            color: GalleryPreviewColors.textSecondary.withValues(alpha: 0.6)),
       );
     }
     return Image.memory(
@@ -133,9 +132,9 @@ class _SmbRemoteImageState extends State<SmbRemoteImage> {
       errorBuilder: (_, __, ___) => Container(
         width: widget.width,
         height: widget.height,
-        color: palette.fill,
+        color: GalleryPreviewColors.fill,
         child: Icon(Icons.broken_image,
-            color: palette.textSecondary.withValues(alpha: 0.6)),
+            color: GalleryPreviewColors.textSecondary.withValues(alpha: 0.6)),
       ),
     );
   }

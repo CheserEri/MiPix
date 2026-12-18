@@ -2,7 +2,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'providers/app_provider.dart';
 import 'services/cache_service.dart';
 import 'services/video_thumbnail_service.dart';
 import 'screens/main_screen.dart';
@@ -15,9 +14,9 @@ void main() {
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
     statusBarColor: Colors.transparent,
-    statusBarIconBrightness: Brightness.light,
+    statusBarIconBrightness: Brightness.dark,
     systemNavigationBarColor: Colors.transparent,
-    systemNavigationBarIconBrightness: Brightness.light,
+    systemNavigationBarIconBrightness: Brightness.dark,
     systemNavigationBarDividerColor: Colors.transparent,
   ));
 
@@ -26,19 +25,15 @@ void main() {
   unawaited(VideoThumbnailService.instance.clearExpiredCache().catchError((_) {}));
 }
 
-class MiPixApp extends ConsumerWidget {
+class MiPixApp extends StatelessWidget {
   const MiPixApp({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final themeMode = ref.watch(themeProvider);
-
+  Widget build(BuildContext context) {
     return MaterialApp(
       title: '米影相册',
       debugShowCheckedModeBanner: false,
-      themeMode: themeMode,
       theme: MiPixTheme.lightTheme,
-      darkTheme: MiPixTheme.darkTheme,
       home: const MainScreen(),
     );
   }
