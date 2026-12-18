@@ -124,4 +124,26 @@ void main() {
     expect(find.text('连接中断，上传失败'), findsOneWidget);
     expect(find.text('远端已存在同名文件，已跳过'), findsOneWidget);
   });
+
+  testWidgets('设计预览：左右滑动切换照片 / 相册 / 传输', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(home: GalleryPreviewScreen()),
+    );
+    await tester.pumpAndSettle();
+
+    final pageView = tester.widget<PageView>(find.byType(PageView));
+    expect(pageView.controller!.page, closeTo(0, 0.01));
+
+    await tester.fling(find.byType(PageView), const Offset(-300, 0), 1200);
+    await tester.pumpAndSettle();
+    expect(pageView.controller!.page, closeTo(1, 0.01));
+
+    await tester.fling(find.byType(PageView), const Offset(-300, 0), 1200);
+    await tester.pumpAndSettle();
+    expect(pageView.controller!.page, closeTo(2, 0.01));
+
+    await tester.fling(find.byType(PageView), const Offset(300, 0), 1200);
+    await tester.pumpAndSettle();
+    expect(pageView.controller!.page, closeTo(1, 0.01));
+  });
 }

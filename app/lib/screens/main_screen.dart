@@ -15,6 +15,7 @@ import '../providers/photo_provider.dart';
 import '../providers/smb_provider.dart';
 import '../providers/transfer_provider.dart';
 import '../widgets/animations.dart';
+import '../widgets/keep_alive_wrapper.dart';
 import 'albums_screen.dart';
 import 'photos_screen.dart';
 import 'settings_screen.dart';
@@ -30,6 +31,7 @@ class MainScreen extends ConsumerStatefulWidget {
 
 class _MainScreenState extends ConsumerState<MainScreen> {
   final LayerBackdrop _backdrop = LayerBackdrop();
+  late final PageController _pageController;
 
   /// 0 = 照片，1 = 相册，2 = 传输。
   int _tab = 0;
@@ -53,6 +55,7 @@ class _MainScreenState extends ConsumerState<MainScreen> {
   @override
   void initState() {
     super.initState();
+    _pageController = PageController();
     unawaited(FluidGlass.ensureInitialized());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _reconcileCurrent();
@@ -61,8 +64,29 @@ class _MainScreenState extends ConsumerState<MainScreen> {
 
   @override
   void dispose() {
+    _pageController.dispose();
     _backdrop.dispose();
     super.dispose();
+  }
+
+  void _switchTab(int index) {
+    if (_menuOpen) setState(() => _menuOpen = false);
+    if (_tab != index) setState(() => _tab = index);
+    if (_pageController.hasClients) {
+      _pageController.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  void _handlePageChanged(int index) {
+    if (_tab == index && !_menuOpen) return;
+    setState(() {
+      _tab = index;
+      _menuOpen = false;
+    });
   }
 
   void _enterSelect(String id) {
@@ -254,17 +278,23 @@ class _MainScreenState extends ConsumerState<MainScreen> {
             Positioned.fill(
               child: BackdropLayer(
                 backdrop: _backdrop,
-                child: IndexedStack(
-                  index: _tab,
+                child: PageView(
+                  controller: _pageController,
+                  onPageChanged: _handlePageChanged,
+                  physics: _selectMode
+                      ? const NeverScrollableScrollPhysics()
+                      : const PageScrollPhysics(),
                   children: [
-                    PhotosScreen(
-                      selectMode: _selectMode,
-                      selectedIds: _selected,
-                      onToggleSelect: _toggleSelect,
-                      onLongPressItem: _enterSelect,
+                    KeepAliveWrapper(
+                      child: PhotosScreen(
+                        selectMode: _selectMode,
+                        selectedIds: _selected,
+                        onToggleSelect: _toggleSelect,
+                        onLongPressItem: _enterSelect,
+                      ),
                     ),
-                    const AlbumsScreen(),
-                    const TransfersScreen(),
+                    const KeepAliveWrapper(child: AlbumsScreen()),
+                    const KeepAliveWrapper(child: TransfersScreen()),
                   ],
                 ),
               ),
@@ -473,10 +503,7 @@ class _MainScreenState extends ConsumerState<MainScreen> {
       height: 64,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => setState(() {
-          _tab = index;
-          _menuOpen = false;
-        }),
+        onTap: () => _switchTab(index),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [

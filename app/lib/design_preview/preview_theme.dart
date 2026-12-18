@@ -26,8 +26,8 @@ abstract final class GalleryPreviewColors {
   /// 分割线。
   static const Color divider = Color(0xFFE8E8EA);
 
-  /// 悬浮玻璃条的磨砂白底：足够不透明，保证底部栏文字清晰可读。
-  static const Color glassTint = Color(0xDBFFFFFF);
+  /// 悬浮玻璃条的磨砂白底：保留背景色透出，同时保证前景文字可读。
+  static const Color glassTint = Color(0xBFFFFFFF);
 
   /// 弹层玻璃的白色薄雾（更接近实心）。
   static const Color menuTint = Color(0xE6FFFFFF);

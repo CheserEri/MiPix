@@ -4,6 +4,7 @@ import 'package:fluid_glass/fluid_glass.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../widgets/keep_alive_wrapper.dart';
 import 'glass_kit.dart';
 import 'preview_albums_tab.dart';
 import 'preview_data.dart';
@@ -26,6 +27,7 @@ class GalleryPreviewScreen extends StatefulWidget {
 
 class _GalleryPreviewScreenState extends State<GalleryPreviewScreen> {
   final LayerBackdrop _backdrop = LayerBackdrop();
+  late final PageController _pageController;
 
   /// 0 = 照片，1 = 相册，2 = 传输。
   int _tab = 0;
@@ -41,14 +43,36 @@ class _GalleryPreviewScreenState extends State<GalleryPreviewScreen> {
   @override
   void initState() {
     super.initState();
+    _pageController = PageController();
     // 预热液态玻璃着色器，避免首帧未折射。
     unawaited(FluidGlass.ensureInitialized());
   }
 
   @override
   void dispose() {
+    _pageController.dispose();
     _backdrop.dispose();
     super.dispose();
+  }
+
+  void _switchTab(int index) {
+    if (_menuOpen) setState(() => _menuOpen = false);
+    if (_tab != index) setState(() => _tab = index);
+    if (_pageController.hasClients) {
+      _pageController.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  void _handlePageChanged(int index) {
+    if (_tab == index && !_menuOpen) return;
+    setState(() {
+      _tab = index;
+      _menuOpen = false;
+    });
   }
 
   void _openViewer(PreviewPhoto photo) {
@@ -138,25 +162,31 @@ class _GalleryPreviewScreenState extends State<GalleryPreviewScreen> {
             Positioned.fill(
               child: BackdropLayer(
                 backdrop: _backdrop,
-                child: IndexedStack(
-                  index: _tab,
+                child: PageView(
+                  controller: _pageController,
+                  onPageChanged: _handlePageChanged,
+                  physics: _selectMode
+                      ? const NeverScrollableScrollPhysics()
+                      : const PageScrollPhysics(),
                   children: [
-                    PreviewPhotosTab(
-                      selectMode: _selectMode,
-                      selectedIndexes: _selected,
-                      onToggleSelect: (index) => setState(() {
-                        _selected.contains(index)
-                            ? _selected.remove(index)
-                            : _selected.add(index);
-                        if (_selected.isEmpty) {
-                          _selectMode = false;
-                        }
-                      }),
-                      onLongPressItem: _enterSelect,
-                      onOpenItem: (index) => _openViewer(_photoAt(index)),
+                    KeepAliveWrapper(
+                      child: PreviewPhotosTab(
+                        selectMode: _selectMode,
+                        selectedIndexes: _selected,
+                        onToggleSelect: (index) => setState(() {
+                          _selected.contains(index)
+                              ? _selected.remove(index)
+                              : _selected.add(index);
+                          if (_selected.isEmpty) {
+                            _selectMode = false;
+                          }
+                        }),
+                        onLongPressItem: _enterSelect,
+                        onOpenItem: (index) => _openViewer(_photoAt(index)),
+                      ),
                     ),
-                    const PreviewAlbumsTab(),
-                    const PreviewTransfersTab(),
+                    const KeepAliveWrapper(child: PreviewAlbumsTab()),
+                    const KeepAliveWrapper(child: PreviewTransfersTab()),
                   ],
                 ),
               ),
@@ -336,7 +366,7 @@ class _GalleryPreviewScreenState extends State<GalleryPreviewScreen> {
       height: 64,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => setState(() => _tab = index),
+        onTap: () => _switchTab(index),
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
