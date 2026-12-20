@@ -337,16 +337,16 @@ class _GalleryPreviewScreenState extends State<GalleryPreviewScreen> {
           AnimatedPositioned(
             duration: const Duration(milliseconds: 240),
             curve: Curves.easeOutCubic,
-            // 内层选中块与外层胶囊四周均留 7 的内距，圆角 25 = 外圆角 32 - 7，
-            // 内外圆弧同心对应。
-            left: 7 + _tab * 107,
-            top: 7,
-            width: 93,
-            height: 50,
+            // 选中内胶囊与底部外胶囊同高、同圆角（32），左右各占 1/3；
+            // 首尾选中时外轮廓与外胶囊边界完全重合。
+            left: _tab * 107,
+            top: 0,
+            width: 107,
+            height: 64,
             child: Container(
               decoration: BoxDecoration(
                 color: Colors.black.withValues(alpha: 0.10),
-                borderRadius: BorderRadius.circular(25),
+                borderRadius: BorderRadius.circular(32),
               ),
             ),
           ),
