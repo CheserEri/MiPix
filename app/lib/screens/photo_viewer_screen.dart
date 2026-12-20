@@ -16,9 +16,10 @@ import '../providers/smb_provider.dart';
 import '../services/smb_service.dart';
 import '../services/download_service.dart';
 import '../services/local_storage_service.dart';
+import '../services/photo_service.dart';
 import '../services/remote_video_proxy.dart';
+import '../widgets/delete_confirm_sheet.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:photo_manager/photo_manager.dart';
 import 'package:exif/exif.dart' as exif_pkg;
 import 'package:video_player/video_player.dart';
 
@@ -649,16 +650,28 @@ Future<void> _sharePhotoAction(
   }
 }
 
-/// 删除本地照片（走系统 MediaStore，会弹出系统确认框）。
+/// 删除本地照片（自绘确认弹窗 + 直接删除，不触发系统授权弹窗）。
 Future<void> _deleteLocalAction(
   BuildContext context,
   WidgetRef ref,
   MediaItem photo,
 ) async {
   final messenger = ScaffoldMessenger.of(context);
+  final message = photo.isVideo
+      ? '要允许米影相册删除这段视频吗？'
+      : '要允许米影相册删除这张照片吗？';
+  final confirmed = await showDeleteConfirmSheet(context, message: message);
+  if (!confirmed) return;
   try {
-    final deleted = await PhotoManager.editor.deleteWithIds([photo.id]);
-    if (deleted.isEmpty) return; // 用户在系统确认框中取消
+    final granted = await PhotoService.ensureDirectDeleteAccess();
+    if (!granted) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('需要授予“所有文件访问权限”才能删除')),
+      );
+      return;
+    }
+    final deleted = await PhotoService.deleteMediaItems([photo]);
+    if (deleted.isEmpty) return;
     if (context.mounted) Navigator.pop(context, true);
     messenger.showSnackBar(const SnackBar(content: Text('已删除')));
   } catch (e) {

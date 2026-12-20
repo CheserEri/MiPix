@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
-import 'package:photo_manager/photo_manager.dart';
 import 'package:share_plus/share_plus.dart';
 import '../models/models.dart';
 import '../providers/album_provider.dart';
@@ -14,8 +13,10 @@ import '../services/smb_service.dart';
 import '../services/video_thumbnail_service.dart';
 import '../services/download_service.dart';
 import '../services/local_storage_service.dart';
+import '../services/photo_service.dart';
 import '../design_preview/preview_theme.dart';
 import '../widgets/animations.dart';
+import '../widgets/delete_confirm_sheet.dart';
 import '../widgets/local_media_thumb.dart';
 import 'photo_viewer_screen.dart';
 
@@ -761,10 +762,25 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
 
   Future<void> _deleteSelected() async {
     final messenger = ScaffoldMessenger.of(context);
-    final ids = _selected.toList();
-    if (ids.isEmpty) return;
+    final selected =
+        _localItems().where((it) => _selected.contains(it.id)).toList();
+    if (selected.isEmpty) return;
+    final message = selected.length == 1
+        ? (selected.first.isVideo
+            ? '要允许米影相册删除这段视频吗？'
+            : '要允许米影相册删除这张照片吗？')
+        : '要允许米影相册删除这 ${selected.length} 项内容吗？';
+    final confirmed = await showDeleteConfirmSheet(context, message: message);
+    if (!confirmed) return;
     try {
-      final deleted = await PhotoManager.editor.deleteWithIds(ids);
+      final granted = await PhotoService.ensureDirectDeleteAccess();
+      if (!granted) {
+        messenger.showSnackBar(
+          const SnackBar(content: Text('需要授予“所有文件访问权限”才能删除')),
+        );
+        return;
+      }
+      final deleted = await PhotoService.deleteMediaItems(selected);
       if (deleted.isEmpty) return;
       if (mounted) {
         setState(() {

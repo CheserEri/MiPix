@@ -98,6 +98,9 @@ class PhotoService {
   /// 位置信息权限的通道（原生侧实现见 MainActivity.ensureMediaLocation）。
   static const MethodChannel _permissionChannel = MethodChannel('mipix/permission');
 
+  /// 本地媒体直接删除通道（原生侧实现见 MainActivity 的 `mipix/media`）。
+  static const MethodChannel _mediaChannel = MethodChannel('mipix/media');
+
   /// `ACCESS_MEDIA_LOCATION` 的授予状态（`null` = 尚未申请过；非 Android 恒为 true）。
   ///
   /// 未授予时 MediaProvider 会云隐照片 EXIF 里的 GPS（长度不变），备份端会静默丢失
@@ -172,6 +175,57 @@ class PhotoService {
 
   /// 跳转到系统的应用权限设置页。
   static Future<void> openSettings() => PhotoManager.openSetting();
+
+  /// 是否已持有直接删除本地媒体所需的权限。
+  static Future<bool> hasDirectDeleteAccess() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      return await _mediaChannel.invokeMethod<bool>('hasDeleteAccess') ?? false;
+    } catch (e) {
+      debugPrint('[media] 查询删除权限失败：$e');
+      return false;
+    }
+  }
+
+  /// 确保已获得直接删除本地媒体所需权限。
+  ///
+  /// Android 11+ 会跳转到本应用的“所有文件访问权限”设置页；
+  /// 用户授权返回后为 true，未授权则为 false。
+  static Future<bool> ensureDirectDeleteAccess() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      return await _mediaChannel.invokeMethod<bool>('requestDeleteAccess') ??
+          false;
+    } catch (e) {
+      debugPrint('[media] 申请删除权限失败：$e');
+      return false;
+    }
+  }
+
+  /// 直接删除本地媒体，返回实际删除成功的资源 id。
+  ///
+  /// Android 侧持有“所有文件访问权限”后走 MediaStore 直接删除，不再弹出
+  /// 系统删除授权弹窗；非 Android 平台沿用 photo_manager 的删除流程。
+  static Future<List<String>> deleteMediaItems(List<MediaItem> items) async {
+    if (items.isEmpty) return const [];
+    if (!Platform.isAndroid) {
+      return PhotoManager.editor.deleteWithIds(
+        items.map((e) => e.id).toList(),
+      );
+    }
+    final deleted = await _mediaChannel.invokeMethod<List<Object?>>(
+      'deleteMedia',
+      {
+        'ids': items.map((e) => e.id).toList(),
+        'videoIds': items
+            .where((e) => e.isVideo)
+            .map((e) => e.id)
+            .toList(),
+        'paths': items.map((e) => e.path).toList(),
+      },
+    );
+    return deleted?.whereType<String>().toList() ?? const [];
+  }
 
   /// 读取本地媒体库，并按 MIUI 相册的结构分为「系统 / 我的 / 更多」三组。
   static Future<LocalLibraryView> getLocalLibrary() async {

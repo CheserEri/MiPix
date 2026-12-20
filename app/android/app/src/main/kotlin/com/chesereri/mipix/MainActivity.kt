@@ -1,19 +1,28 @@
 package com.chesereri.mipix
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.ContentUris
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Environment
 import android.os.PowerManager
+import android.provider.MediaStore
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
+import java.io.File
 
 /**
  * 备份传输期间的保活锁宿主。
@@ -33,13 +42,19 @@ class MainActivity : FlutterActivity() {
     private val channelName = "mipix/keepalive"
     private val permissionChannelName = "mipix/permission"
     private val thumbnailChannelName = "mipix/video_thumbnail"
+    private val mediaChannelName = "mipix/media"
 
     /// 位置信息权限申请的回调标识（任意不冲突的值即可）。
     private val mediaLocationRequestCode = 0x4D50
 
+    /// “所有文件访问权限”设置页 / 旧系统写存储权限的回调标识。
+    private val manageStorageRequestCode = 0x4D51
+    private val writeStorageRequestCode = 0x4D52
+
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var pendingMediaLocationResult: MethodChannel.Result? = null
+    private var pendingDeleteAccessResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -71,6 +86,118 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, mediaChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "hasDeleteAccess" -> result.success(hasDirectDeleteAccess())
+                    "requestDeleteAccess" -> requestDirectDeleteAccess(result)
+                    "deleteMedia" -> deleteMedia(call, result)
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun hasDirectDeleteAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    /**
+     * 申请直接删除媒体所需权限：
+     * - Android 11+：跳到本应用的“所有文件访问权限”设置页；
+     * - Android 10 及以下：申请写外部存储权限。
+     */
+    private fun requestDirectDeleteAccess(result: MethodChannel.Result) {
+        if (hasDirectDeleteAccess()) {
+            result.success(true)
+            return
+        }
+        pendingDeleteAccessResult?.success(false)
+        pendingDeleteAccessResult = result
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            try {
+                startActivityForResult(intent, manageStorageRequestCode)
+            } catch (_: ActivityNotFoundException) {
+                try {
+                    startActivityForResult(
+                        Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+                        manageStorageRequestCode
+                    )
+                } catch (_: Exception) {
+                    pendingDeleteAccessResult = null
+                    result.success(false)
+                }
+            } catch (_: Exception) {
+                pendingDeleteAccessResult = null
+                result.success(false)
+            }
+        } else {
+            requestPermissions(
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                writeStorageRequestCode
+            )
+        }
+    }
+
+    /**
+     * 直接删除本地媒体（图片/视频）。
+     *
+     * 持有“所有文件访问权限”时按 MediaStore URI 直接删除，不触发系统
+     * 删除授权弹窗；MediaStore 删除失败时回退为删除文件并通知媒体库刷新。
+     * 返回实际删除成功的资源 id 列表。
+     */
+    private fun deleteMedia(call: MethodCall, result: MethodChannel.Result) {
+        if (!hasDirectDeleteAccess()) {
+            result.error("permission_required", "all files access required", null)
+            return
+        }
+        val ids = call.argument<List<String>>("ids") ?: emptyList()
+        val videoIds = (call.argument<List<String>>("videoIds") ?: emptyList()).toHashSet()
+        val paths = call.argument<List<String>>("paths") ?: emptyList()
+        Thread {
+            val deleted = ArrayList<String>()
+            for ((index, id) in ids.withIndex()) {
+                val numericId = id.toLongOrNull() ?: continue
+                val baseUri = if (videoIds.contains(id)) {
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                } else {
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                }
+                val uri = ContentUris.withAppendedId(baseUri, numericId)
+                var removed = false
+                try {
+                    removed = contentResolver.delete(uri, null, null) > 0
+                } catch (_: Exception) {
+                    removed = false
+                }
+                if (!removed) {
+                    val path = paths.getOrNull(index)
+                    if (!path.isNullOrEmpty()) {
+                        try {
+                            val file = File(path)
+                            if (file.exists() && file.delete()) {
+                                removed = true
+                                MediaScannerConnection.scanFile(
+                                    applicationContext, arrayOf(path), null, null
+                                )
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                if (removed) deleted.add(id)
+            }
+            runOnUiThread { result.success(deleted) }
+        }.start()
     }
 
     /**
@@ -153,7 +280,23 @@ class MainActivity : FlutterActivity() {
             pendingMediaLocationResult = null
             return
         }
+        if (requestCode == writeStorageRequestCode) {
+            val pending = pendingDeleteAccessResult
+            pendingDeleteAccessResult = null
+            pending?.success(hasDirectDeleteAccess())
+            return
+        }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == manageStorageRequestCode) {
+            val pending = pendingDeleteAccessResult
+            pendingDeleteAccessResult = null
+            pending?.success(hasDirectDeleteAccess())
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     private fun acquireKeepAlive() {
