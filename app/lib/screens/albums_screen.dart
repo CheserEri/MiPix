@@ -117,7 +117,7 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen>
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
           child: Center(
-            child: Text('加载失败: $err', style: GalleryPreviewText.secondary),
+            child: Text('加载失败，请稍后重试', style: GalleryPreviewText.secondary),
           ),
         ),
       ],
@@ -325,7 +325,7 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen>
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
           child: Center(
-            child: Text('加载失败: $err',
+            child: Text('加载失败，请稍后重试',
                 textAlign: TextAlign.center,
                 style: GalleryPreviewText.secondary),
           ),

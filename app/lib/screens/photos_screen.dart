@@ -154,7 +154,7 @@ class _PhotosScreenState extends ConsumerState<PhotosScreen>
               child: Padding(
                 padding: EdgeInsets.fromLTRB(24, 0, 24, bottomInset),
                 child: Text(
-                  '加载失败: $err',
+                  '加载失败，请稍后重试',
                   textAlign: TextAlign.center,
                   style: GalleryPreviewText.secondary,
                 ),

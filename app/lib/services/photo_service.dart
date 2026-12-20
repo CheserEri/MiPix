@@ -268,13 +268,26 @@ class PhotoService {
         return _toMediaItems(await _screenshotAssetsRange(start, pageSize));
     }
 
-    final path = await AssetPathEntity.fromId(
-      albumId,
-      filterOption: _descOrder,
-    );
-    final assets = await path.getAssetListPaged(page: page, size: pageSize);
-    return _toMediaItems(assets);
+    try {
+      final path = await AssetPathEntity.fromId(
+        albumId,
+        filterOption: _descOrder,
+      );
+      final assets = await path.getAssetListPaged(page: page, size: pageSize);
+      return await _toMediaItems(assets);
+    } on StateError catch (e) {
+      // 相册里最后一张照片被删除或移出后，MediaStore 中该桶会消失，
+      // photo_manager 的 fromId 随之抛 StateError；这里按空相册处理。
+      if (_isMissingPathError(e)) {
+        debugPrint('[album] 相册已不存在或为空：$albumId');
+        return [];
+      }
+      rethrow;
+    }
   }
+
+  static bool _isMissingPathError(StateError error) =>
+      error.message.contains('Unable to fetch properties for path');
 
   /// 相册（含虚拟相册）的资源总数，用于判断分页是否还有更多。
   static Future<int> mediaCountOf(String albumId) async {

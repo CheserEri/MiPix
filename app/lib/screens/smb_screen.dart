@@ -72,7 +72,7 @@ class SmbScreen extends ConsumerWidget {
                 error: (err, _) => _EmptyState(
                   icon: Icons.error_outline_rounded,
                   title: '加载失败',
-                  subtitle: err.toString(),
+                  subtitle: '请稍后重试，或检查服务器配置',
                 ),
                 data: (servers) {
                   if (servers.isEmpty) {

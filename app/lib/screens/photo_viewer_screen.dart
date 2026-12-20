@@ -640,9 +640,10 @@ Future<void> _sharePhotoAction(
       await Share.shareXFiles([XFile(photo.path)], text: photo.name);
     }
   } catch (e) {
+    debugPrint('[share] 分享失败：$e');
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('分享失败: $e')),
+        const SnackBar(content: Text('分享失败，请稍后重试')),
       );
     }
   }
@@ -661,7 +662,8 @@ Future<void> _deleteLocalAction(
     if (context.mounted) Navigator.pop(context, true);
     messenger.showSnackBar(const SnackBar(content: Text('已删除')));
   } catch (e) {
-    messenger.showSnackBar(SnackBar(content: Text('删除失败: $e')));
+    debugPrint('[viewer] 删除失败：$e');
+    messenger.showSnackBar(const SnackBar(content: Text('删除失败，请稍后重试')));
   }
 }
 
@@ -709,9 +711,10 @@ Future<void> _backupPhotoAction(
       SnackBar(content: Text(message)),
     );
   } catch (e) {
+    debugPrint('[viewer] 备份失败：$e');
     if (!context.mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('备份失败: $e')),
+      const SnackBar(content: Text('备份失败，请检查 SMB 配置或后端连接')),
     );
   }
 }
@@ -733,7 +736,10 @@ Future<void> _downloadRemoteAction(
     }
     messenger.showSnackBar(SnackBar(content: Text(_downloadMessage(outcome))));
   } catch (e) {
-    messenger.showSnackBar(SnackBar(content: Text('下载失败: $e')));
+    debugPrint('[viewer] 下载失败：$e');
+    messenger.showSnackBar(
+      const SnackBar(content: Text('下载失败，请检查 SMB 配置或网络连接')),
+    );
   }
 }
 

@@ -226,10 +226,11 @@ class _MainScreenState extends ConsumerState<MainScreen> {
         SnackBar(content: Text(_backupResultMessage(result))),
       );
     } catch (e) {
+      debugPrint('[backup] 备份失败：$e');
       if (!mounted) return;
       setState(() => _backingUp = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('备份失败: $e')),
+        const SnackBar(content: Text('备份失败，请检查 SMB 配置或后端连接')),
       );
     }
   }

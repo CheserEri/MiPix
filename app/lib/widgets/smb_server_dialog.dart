@@ -264,8 +264,9 @@ class _SmbServerDialogState extends State<_SmbServerDialog> {
         }
       }
     } catch (e) {
+      debugPrint('[smb] 获取共享名失败：$e');
       if (mounted) {
-        _showSnack('获取共享名失败：$e', isError: true);
+        _showSnack('获取共享名失败，请稍后重试', isError: true);
       }
     } finally {
       if (mounted) setState(() => _probingShares = false);
@@ -300,8 +301,9 @@ class _SmbServerDialogState extends State<_SmbServerDialog> {
         }
       }
     } catch (e) {
+      debugPrint('[smb] 获取目录失败：$e');
       if (mounted) {
-        _showSnack('获取目录失败：$e', isError: true);
+        _showSnack('获取目录失败，请稍后重试', isError: true);
       }
     } finally {
       if (mounted) setState(() => _probingPaths = false);
@@ -321,8 +323,9 @@ class _SmbServerDialogState extends State<_SmbServerDialog> {
         _showSnack(ok ? '连接成功' : '连接失败', isError: !ok);
       }
     } catch (e) {
+      debugPrint('[smb] 连接测试失败：$e');
       if (mounted) {
-        _showSnack('测试失败：$e', isError: true);
+        _showSnack('测试失败，请检查地址、账号与密码', isError: true);
       }
     } finally {
       if (mounted) setState(() => _testingConnection = false);
@@ -499,9 +502,10 @@ class _RootPathDialogState extends State<_RootPathDialog> {
         _loading = false;
       });
     } catch (e) {
+      debugPrint('[smb] 读取目录失败：$e');
       if (!mounted) return;
       setState(() {
-        _error = e.toString();
+        _error = '目录读取失败，请稍后重试';
         _loading = false;
       });
     }

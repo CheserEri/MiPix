@@ -169,7 +169,7 @@ class _TransfersScreenState extends ConsumerState<TransfersScreen>
             child: Padding(
               padding: const EdgeInsets.all(32),
               child: Center(
-                child: Text('加载失败: $err',
+                child: Text('加载失败，请稍后重试',
                     style: GalleryPreviewText.secondary),
               ),
             ),
@@ -408,9 +408,10 @@ class _TransfersScreenState extends ConsumerState<TransfersScreen>
       setState(() => _preparingAll = false);
       await _backup(pending);
     } catch (e) {
+      debugPrint('[transfers] 读取本地媒体库失败：$e');
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('读取本地媒体库失败：$e')),
+        const SnackBar(content: Text('读取本地媒体库失败，请稍后重试')),
       );
     } finally {
       if (mounted) setState(() => _preparingAll = false);

@@ -57,6 +57,13 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
   /// 本地相册正在追加下一页（用于显示底部加载指示）。
   bool _loadingMoreLocal = false;
 
+  /// 是否展示过本地相册内容，用于区分「进入时就是空相册」与「内容被删空」。
+  bool _hasShownLocalItems = false;
+
+  /// 相册内容被删空后待执行的自动返回。
+  bool _pendingEmptyExit = false;
+  bool _leavingEmptyAlbum = false;
+
   final ScrollController _scrollController = ScrollController();
 
   /// 4 列网格，与「照片」页保持一致。
@@ -82,9 +89,54 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 订阅路由状态：从查看器 / 弹层返回后若相册已空，补一次自动退页。
+    ModalRoute.of(context);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (widget.isLocal) {
+        final items = ref.read(albumItemsProvider(widget.albumId)).valueOrNull;
+        if (items != null) _handleLocalItems(items);
+      }
+      _leaveEmptyAlbumIfCurrent();
+    });
+  }
+
+  @override
   void dispose() {
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _handleLocalItems(List<MediaItem> items) {
+    if (widget.isSettingCover) return;
+    if (items.isNotEmpty) {
+      _hasShownLocalItems = true;
+      _pendingEmptyExit = false;
+      return;
+    }
+    if (!_hasShownLocalItems) return;
+    _pendingEmptyExit = true;
+    _leaveEmptyAlbumIfCurrent();
+  }
+
+  void _leaveEmptyAlbumIfCurrent() {
+    if (!_pendingEmptyExit || _leavingEmptyAlbum || !mounted) return;
+    final route = ModalRoute.of(context);
+    if (route == null || !route.isCurrent) return;
+    _leavingEmptyAlbum = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final current = ModalRoute.of(context);
+      if (current != null && !current.isCurrent) {
+        _leavingEmptyAlbum = false;
+        return;
+      }
+      // 相册已空（最后一张被删除或移出）：刷新相册列表后回到上一级。
+      ref.read(localLibraryProvider.notifier).load();
+      Navigator.of(context).maybePop();
+    });
   }
 
   void _onScroll() {
@@ -210,7 +262,13 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
     ).then((deleted) {
       // 只有查看器里确实删除了照片才需要重载列表；否则重载会把分页
       // 退回到第一页，返回时滚动位置也跟着丢失（老照片页跳回近期页）。
-      if (mounted && deleted == true) _refresh();
+      if (!mounted) return;
+      if (deleted == true) _refresh();
+      if (widget.isLocal) {
+        final items = ref.read(albumItemsProvider(widget.albumId)).valueOrNull;
+        if (items != null) _handleLocalItems(items);
+      }
+      _leaveEmptyAlbumIfCurrent();
     });
   }
 
@@ -385,6 +443,7 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
         (prev, next) {
           final prevItems = prev?.valueOrNull;
           final nextItems = next.valueOrNull;
+          if (nextItems != null) _handleLocalItems(nextItems);
           if (prevItems == null || nextItems == null) return;
           // 尾部追加（加载更早的内容）不是新增照片，不播放入场动画。
           if (prevItems.isNotEmpty &&
@@ -441,15 +500,18 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 24),
               child: Text(
-                '加载失败: $err',
+                '加载失败，请稍后重试',
                 textAlign: TextAlign.center,
                 style: GalleryPreviewText.secondary,
               ),
             ),
           ),
           data: (items) {
+            _handleLocalItems(items);
             if (items.isEmpty) {
-              return _emptyState();
+              return _pendingEmptyExit
+                  ? const SizedBox.shrink()
+                  : _emptyState();
             }
             // 首屏不足一屏时自动补下一页，否则没有滚动事件可触发加载更多。
             WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -585,7 +647,7 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 24),
               child: Text(
-                '加载失败: $err',
+                '加载失败，请稍后重试',
                 textAlign: TextAlign.center,
                 style: GalleryPreviewText.secondary,
               ),
@@ -688,9 +750,11 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
     try {
       await Share.shareXFiles(selected.map((e) => XFile(e.path)).toList());
     } catch (e) {
+      debugPrint('[share] 发送失败：$e');
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('发送失败: $e')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('发送失败，请稍后重试')),
+        );
       }
     }
   }
@@ -711,7 +775,8 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
       _refresh();
       messenger.showSnackBar(SnackBar(content: Text('已删除 ${deleted.length} 项')));
     } catch (e) {
-      messenger.showSnackBar(SnackBar(content: Text('删除失败: $e')));
+      debugPrint('[album] 删除失败：$e');
+      messenger.showSnackBar(const SnackBar(content: Text('删除失败，请稍后重试')));
     }
   }
 
@@ -889,9 +954,10 @@ class _PhotoGridScreenState extends ConsumerState<PhotoGridScreen> {
             Navigator.pop(context, coverPath);
           }
         } catch (e) {
+          debugPrint('[smb] 设置封面失败：$e');
           if (mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text('设置失败: $e')),
+              const SnackBar(content: Text('设置失败，请稍后重试')),
             );
           }
         }
