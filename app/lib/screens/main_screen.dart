@@ -473,9 +473,11 @@ class _MainScreenState extends ConsumerState<MainScreen> {
           AnimatedPositioned(
             duration: const Duration(milliseconds: 240),
             curve: Curves.easeOutCubic,
-            left: 3.5 + _tab * 107,
+            // 内层选中块与外层胶囊四周均留 7 的内距，圆角 25 = 外圆角 32 - 7，
+            // 内外圆弧同心对应。
+            left: 7 + _tab * 107,
             top: 7,
-            width: 100,
+            width: 93,
             height: 50,
             child: Container(
               decoration: BoxDecoration(
