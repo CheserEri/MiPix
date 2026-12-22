@@ -210,12 +210,32 @@ class _MainScreenState extends ConsumerState<MainScreen> {
       return;
     }
     setState(() => _backingUp = true);
+    // 任务真正入队后立即收起弹层，让用户能马上切到传输页看到新任务；
+    // 后续上传进度由传输队列展示，不再让弹层一直转圈等到整批上传结束。
+    var queuedNotified = false;
     try {
-      final result = await ref
-          .read(transfersProvider.notifier)
-          .backupPhotos(server.id, paths);
+      final result = await ref.read(transfersProvider.notifier).backupPhotos(
+            server.id,
+            paths,
+            onQueued: (queued) {
+              if (!mounted || queued <= 0) return;
+              queuedNotified = true;
+              setState(() {
+                _backingUp = false;
+                _backupSheetOpen = false;
+                _selectMode = false;
+                _selected.clear();
+              });
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  duration: const Duration(seconds: 2),
+                  content: Text('已加入备份队列 $queued 项，正在上传'),
+                ),
+              );
+            },
+          );
       unawaited(ref.read(defaultServerProvider.notifier).select(server.id));
-      if (!mounted) return;
+      if (!mounted || queuedNotified) return;
       setState(() {
         _backingUp = false;
         _backupSheetOpen = false;
@@ -229,6 +249,7 @@ class _MainScreenState extends ConsumerState<MainScreen> {
       debugPrint('[backup] 备份失败：$e');
       if (!mounted) return;
       setState(() => _backingUp = false);
+      if (queuedNotified) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('备份失败，请检查 SMB 配置或后端连接')),
       );

@@ -1008,6 +1008,7 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
     String serverId,
     List<String> localPaths, {
     void Function()? onPlanReady,
+    void Function(int queued)? onQueued,
   }) async {
     // 请求路径在首次 await 前预占位：其他入口（传输页、查看器、重试失败）
     // 即使同时触发同一批文件，也只会作为 skipAlreadyActive 跳过，不会重复建任务。
@@ -1026,6 +1027,7 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
         serverId,
         localPaths,
         onPlanReady: onPlanReady,
+        onQueued: onQueued,
         reservedByOthers: reservedByOthers,
       );
     } finally {
@@ -1038,13 +1040,15 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
     String serverId,
     List<String> localPaths, {
     void Function()? onPlanReady,
+    void Function(int queued)? onQueued,
     Set<String> reservedByOthers = const <String>{},
   }) async {
     var planNotified = false;
-    void notifyPlanReady() {
+    void notifyPlanReady([int queued = 0]) {
       if (planNotified) return;
       planNotified = true;
       onPlanReady?.call();
+      onQueued?.call(queued);
     }
     final servers = await _storage.getSmbServers();
     final server = servers.firstWhere((s) => s.id == serverId);
@@ -1324,7 +1328,7 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
           ),
       ]);
       await load();
-      notifyPlanReady();
+      notifyPlanReady(pending.length);
 
       // 为每个 worker 建立一条独立连接；NAS 限制并发连接数时按实际数量降级。
       // 至少建一条：即使本次全是分片上传的大文件（小文件 worker 池为空），
