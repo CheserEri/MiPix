@@ -28,6 +28,7 @@ class LocalPhotosNotifier extends StateNotifier<AsyncValue<List<MediaItem>>> {
   /// 媒体库总数，用于判断是否还有更早的照片未加载。
   int _total = 0;
   bool _loadingMore = false;
+  int _loadVersion = 0;
 
   bool get hasMore => (state.valueOrNull?.length ?? 0) < _total;
 
@@ -42,9 +43,11 @@ class LocalPhotosNotifier extends StateNotifier<AsyncValue<List<MediaItem>>> {
   /// [fromChange] 为 true 表示这次刷新由系统媒体库变更（如截图）触发，
   /// 此时会记录相对上次列表新增的照片 id，让界面只让「新照片」淡入。
   Future<void> load({bool fromChange = false}) async {
+    final version = ++_loadVersion;
     if (!state.hasValue) state = const AsyncValue.loading();
     try {
       final access = await _ref.read(localAccessProvider.notifier).ensure();
+      if (!mounted || version != _loadVersion) return;
       if (!access.canRead) {
         _total = 0;
         state = const AsyncValue.data([]);
@@ -60,6 +63,7 @@ class LocalPhotosNotifier extends StateNotifier<AsyncValue<List<MediaItem>>> {
         PhotoService.totalMediaCount(),
       ]);
       final photos = results[0] as List<MediaItem>;
+      if (!mounted || version != _loadVersion) return;
       _total = results[1] as int;
       if (fromChange && state.hasValue) {
         final oldIds = state.value!.map((p) => p.id).toSet();
@@ -73,22 +77,28 @@ class LocalPhotosNotifier extends StateNotifier<AsyncValue<List<MediaItem>>> {
       }
       state = AsyncValue.data(photos);
     } catch (e, st) {
+      if (!mounted || version != _loadVersion) return;
       state = AsyncValue.error(e, st);
     }
   }
 
   /// 追加下一页更早的照片（按创建时间倒序）。
   Future<void> loadMore() async {
-    if (_loadingMore || !hasMore) return;
     final current = state.valueOrNull;
-    if (current == null) return;
+    if (_loadingMore || current == null || current.length >= _total) return;
+    final version = _loadVersion;
     _loadingMore = true;
     try {
       final next = await PhotoService.getMediaRange(
         start: current.length,
         count: PhotoService.mediaPageSize,
       );
-      if (!mounted) return;
+      // 期间若发生了整表刷新，旧分页结果直接丢弃，避免覆盖新列表。
+      if (!mounted ||
+          version != _loadVersion ||
+          !identical(state.valueOrNull, current)) {
+        return;
+      }
       if (next.isEmpty) {
         _total = current.length;
         return;

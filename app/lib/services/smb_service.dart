@@ -50,7 +50,9 @@ typedef UploadPhaseCallback = void Function(
     TransferPhase phase, int bytes, int total);
 
 class SmbService {
-  final Map<String, _ConnectionWrapper> _connections = {};
+  // 连接池与建连锁必须是进程级共享的：UI 多处会各自 new SmbService()，
+  // 若放在实例上，旧实例的连接永远不会被复用/关闭，并发建连闸门也会失效。
+  static final Map<String, _ConnectionWrapper> _connections = {};
   static const _maxConnectionAge = Duration(minutes: 1);
   SharedPreferences? _prefs;
   final CacheService _cacheService = CacheService();
@@ -93,7 +95,7 @@ class SmbService {
   /// transport 上跑一遍会话建立、报文交错，服务端直接拒绝 → `SmbAuthException`。
   /// 这正是「8 路并发加载缩略图 → 只有前几张成功，其余全部碎图」的根因。
   /// 因此建连必须串行，并在对外发布连接前把 session/tree 预热好。
-  Future<void> _connectLock = Future<void>.value();
+  static Future<void> _connectLock = Future<void>.value();
 
   Future<T> _withConnectLock<T>(Future<T> Function() action) {
     final result = _connectLock.then((_) => action());
@@ -110,8 +112,8 @@ class SmbService {
   /// 又会继续新建连接，形成雪崩（实测峰值曾冲到 17 条）。
   /// 因此所有 [SmbConnect.connectAuth] 统一经过此闸门限流，把建连峰值压到服务端可接受的范围。
   static const int _maxConcurrentConnects = 3;
-  int _activeConnects = 0;
-  Completer<void>? _connectGate;
+  static int _activeConnects = 0;
+  static Completer<void>? _connectGate;
 
   Future<void> _acquireConnectSlot() async {
     while (_activeConnects >= _maxConcurrentConnects) {
@@ -128,6 +130,8 @@ class SmbService {
     gate?.complete();
   }
 
+  static const Duration _connectTimeout = Duration(seconds: 20);
+
   /// 经 [_maxConcurrentConnects] 闸门限流的建连入口，替代直接调用
   /// [SmbConnect.connectAuth]。
   Future<SmbConnect> _connectAuthGated(
@@ -136,13 +140,22 @@ class SmbService {
   }) async {
     await _acquireConnectSlot();
     try {
-      return await SmbConnect.connectAuth(
+      final future = SmbConnect.connectAuth(
         host: config.host,
         domain: config.domain,
         username: config.username,
         password: config.password ?? '',
         onDisconnect: onDisconnect,
       );
+      try {
+        return await future.timeout(_connectTimeout);
+      } on TimeoutException {
+        // 超时后迟到的连接仍可能建立成功，必须关掉回收，避免服务端会话泄漏。
+        unawaited(future
+            .then((connect) => _closeQuietly(connect))
+            .catchError((Object _) {}));
+        throw TimeoutException('SMB 连接超时', _connectTimeout);
+      }
     } finally {
       _releaseConnectSlot();
     }
@@ -2091,7 +2104,7 @@ class SmbService {
   ///
   /// 必须加超时：连接断开后 `close()` 内部仍会发 tree disconnect 并等响应，
   /// 无上限时每条死连接都要空转十几秒，几条例连接就能让一批备份「卡住不动」。
-  Future<void> _closeQuietly(SmbConnect connect) async {
+  static Future<void> _closeQuietly(SmbConnect connect) async {
     try {
       await connect.close().timeout(const Duration(seconds: 5));
     } catch (_) {

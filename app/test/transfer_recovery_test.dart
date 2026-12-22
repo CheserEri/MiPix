@@ -360,6 +360,61 @@ void main() {
       );
       expect(result, isEmpty);
     });
+
+    test('根目录（空串）提供远端索引时正常核对，避免误删已同步记录', () {
+      final result = reconcileSynced(
+        candidates: ['/root/a.jpg', '/root/b.jpg'],
+        albumOf: {'/root/a.jpg': '', '/root/b.jpg': ''},
+        remoteIndex: {
+          '': {'a.jpg': 10, 'b.jpg': 99},
+        },
+        localSizes: {'/root/a.jpg': 10, '/root/b.jpg': 20},
+      );
+      expect(result, {'/root/a.jpg'});
+    });
+
+    test('根目录远端索引显式读取失败（null）时放弃本轮', () {
+      final result = reconcileSynced(
+        candidates: ['/root/a.jpg'],
+        albumOf: {'/root/a.jpg': ''},
+        remoteIndex: {'': null},
+        localSizes: {'/root/a.jpg': 10},
+      );
+      expect(result, isNull);
+    });
+  });
+
+  group('transferFailureMessage / normalizeTransferErrorMessage', () {
+    test('连接类异常归为统一的断网提示，其余归为上传失败提示', () {
+      expect(
+        transferFailureMessage(const SocketException('Connection reset by peer')),
+        transferConnectionFailedMessage,
+      );
+      expect(
+        transferFailureMessage(Exception('disk full')),
+        transferUploadFailedMessage,
+      );
+    });
+
+    test('历史原始异常文案不再直接展示给用户', () {
+      expect(normalizeTransferErrorMessage('Interrupted'),
+          transferInterruptedMessage);
+      expect(normalizeTransferErrorMessage('Cancelled by user'),
+          transferCancelledMessage);
+      expect(normalizeTransferErrorMessage('重连失败：SocketException'),
+          transferConnectionFailedMessage);
+      expect(normalizeTransferErrorMessage('本批已中断：Bad state'),
+          transferBatchInterruptedMessage);
+      expect(normalizeTransferErrorMessage("Instance of 'SmbException'"),
+          transferUploadFailedMessage);
+      expect(normalizeTransferErrorMessage('Exception: denied'),
+          transferUploadFailedMessage);
+      expect(normalizeTransferErrorMessage('SocketException: reset'),
+          transferUploadFailedMessage);
+      expect(normalizeTransferErrorMessage(conflictMsgRemoteLarger),
+          conflictMsgRemoteLarger);
+      expect(normalizeTransferErrorMessage(null), '');
+    });
   });
 
   group('TransferStatus 终态语义', () {

@@ -221,6 +221,50 @@ String _sanitizeError(Object error, [String? redact]) {
   return text.length <= maxLen ? text : '${text.substring(0, maxLen)}…';
 }
 
+const String transferInterruptedMessage = '上次传输中断，请点击「重试失败」继续';
+const String transferCancelledMessage = '已取消传输';
+const String transferConnectionFailedMessage = '网络连接中断，上传失败，请点击「重试失败」继续';
+const String transferUploadFailedMessage = '上传失败，请点击「重试失败」继续';
+const String transferBatchInterruptedMessage = '本批已中断，请点击「重试失败」继续';
+
+/// 把上传异常收敛成用户可读的失败原因，原始异常只写日志不展示到界面。
+String transferFailureMessage(Object error) =>
+    SmbService.isConnectionError(error)
+        ? transferConnectionFailedMessage
+        : transferUploadFailedMessage;
+
+/// 兼容旧版本已经落盘的原始异常 / 内部英文提示，展示前统一转成友好文案。
+String normalizeTransferErrorMessage(String? message) {
+  final text = message?.trim() ?? '';
+  if (text.isEmpty) return text;
+  if (text == 'Interrupted') return transferInterruptedMessage;
+  if (text == 'Cancelled by user') return transferCancelledMessage;
+  if (text.startsWith('重连失败')) return transferConnectionFailedMessage;
+  if (text.startsWith('本批已中断')) return transferBatchInterruptedMessage;
+  const rawPrefixes = [
+    'Instance of ',
+    'Exception',
+    'Error',
+    'Bad state',
+    "Can't ",
+    'Cant ',
+    'Socket',
+    'Timeout',
+    'SmbException',
+    'SmbError',
+    'PlatformException',
+    'FileSystemException',
+    'PathNotFoundException',
+    'OSError',
+    'Failed host lookup',
+    'Access is denied',
+  ];
+  for (final prefix in rawPrefixes) {
+    if (text.startsWith(prefix)) return transferUploadFailedMessage;
+  }
+  return text;
+}
+
 /// 计算「与服务器核对后仍视为已备份」的本地路径集合。
 ///
 /// 返回 `null` 表示**本轮清单不完整**：只要有任一相册的远端清单读取失败
@@ -239,7 +283,11 @@ Set<String>? reconcileSynced({
 }) {
   // 清单完整性检查放最前：任一相册读取失败即放弃，绝不产出部分结果。
   for (final album in albumOf.values) {
-    if (album.isEmpty) continue;
+    if (album.isEmpty) {
+      // 根目录索引显式读取失败时同样放弃本轮；完全未提供根目录索引时保持旧语义跳过。
+      if (remoteIndex.containsKey('') && remoteIndex[''] == null) return null;
+      continue;
+    }
     if (!remoteIndex.containsKey(album) || remoteIndex[album] == null) {
       return null;
     }
@@ -248,10 +296,11 @@ Set<String>? reconcileSynced({
   final stillSynced = <String>{};
   for (final p in candidates) {
     final album = albumOf[p] ?? '';
-    if (album.isEmpty) continue;
+    final remoteMap = remoteIndex[album];
+    if (album.isEmpty && remoteMap == null) continue;
     final size = localSizes[p];
     if (size == null) continue; // 本地已删/不可读：丢弃记录。
-    final remoteSize = remoteIndex[album]?[p.split('/').last];
+    final remoteSize = remoteMap?[p.split('/').last];
     // 远端已有「同名同大小」才算已备份；同名不同大小不能误标。
     if (size > 0 && remoteSize != null && remoteSize == size) {
       stillSynced.add(p);
@@ -601,10 +650,14 @@ class SyncedPhotosNotifier extends StateNotifier<Map<String, Set<String>>> {
   Timer? _flushTimer;
   bool _writing = false;
   bool _flushAgain = false;
+  late final Future<void> _initialLoad;
 
   SyncedPhotosNotifier() : super(<String, Set<String>>{}) {
-    load();
+    _initialLoad = load();
   }
+
+  /// 初始磁盘记录加载完成。
+  Future<void> get ready => _initialLoad;
 
   Future<void> load() async {
     try {
@@ -704,8 +757,13 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
   /// 各任务当前阶段及其开始时刻，仅用于阶段级耗时日志；任务结束即移除。
   final Map<String, _PhaseTrace> _phaseTraces = {};
 
+  /// 正在准备 / 上传的本地路径，防止不同入口并发批次重复上传同一文件。
+  final Set<String> _reservedLocalPaths = {};
+
+  late final Future<void> _initialized;
+
   TransfersNotifier(this._ref) : super(const AsyncValue.loading()) {
-    _init();
+    _initialized = _init();
   }
 
   /// 加载历史记录，并把上次进程被杀死时残留的 running/pending 任务标记为失败。
@@ -719,8 +777,14 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
       final tasks = await _storage.getTransfers();
       var changed = false;
       final reconciled = tasks.map((t) {
-        if (t.status != TransferStatus.running &&
-            t.status != TransferStatus.pending) {
+        final interrupted = t.status == TransferStatus.running ||
+            t.status == TransferStatus.pending;
+        final normalizedError = interrupted
+            ? transferInterruptedMessage
+            : (t.errorMessage == null
+                ? null
+                : normalizeTransferErrorMessage(t.errorMessage));
+        if (!interrupted && normalizedError == t.errorMessage) {
           return t;
         }
         changed = true;
@@ -733,10 +797,10 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
           totalBytes: t.totalBytes,
           writtenBytes: t.writtenBytes,
           progress: t.progress,
-          status: TransferStatus.failed,
-          errorMessage: 'Interrupted',
+          status: interrupted ? TransferStatus.failed : t.status,
+          errorMessage: normalizedError,
           createdAt: t.createdAt,
-          updatedAt: DateTime.now(),
+          updatedAt: interrupted ? DateTime.now() : t.updatedAt,
         );
       }).toList();
       if (changed) await _storage.saveTransfers(reconciled);
@@ -804,7 +868,7 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
           writtenBytes: t.writtenBytes,
           progress: t.progress,
           status: TransferStatus.failed,
-          errorMessage: 'Cancelled by user',
+          errorMessage: transferCancelledMessage,
           createdAt: t.createdAt,
           updatedAt: DateTime.now(),
         );
@@ -880,6 +944,7 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
   /// 用户在网络恢复后点「重试失败」即可一次性续传，无需重新挑选照片。
   /// 按服务器分组，各自续传到原本的目标服务器。
   Future<BackupResult> retryFailedUploads() async {
+    await _initialized;
     final tasks = state.valueOrNull ?? const <TransferTask>[];
     final failed = tasks
         .where((t) =>
@@ -944,17 +1009,27 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
     List<String> localPaths, {
     void Function()? onPlanReady,
   }) async {
+    // 请求路径在首次 await 前预占位：其他入口（传输页、查看器、重试失败）
+    // 即使同时触发同一批文件，也只会作为 skipAlreadyActive 跳过，不会重复建任务。
+    final requestedPaths =
+        localPaths.where((p) => p.isNotEmpty).toSet();
+    final reservedByOthers = _reservedLocalPaths.intersection(requestedPaths);
+    final newlyReserved = requestedPaths.difference(_reservedLocalPaths);
+    _reservedLocalPaths.addAll(newlyReserved);
     // 传输批次期间持有保活锁（PARTIAL_WAKE_LOCK + WifiLock），抑制息屏后
     // WiFi 省电导致的 SMB 会话停顿/断开。无论正常完成、异常还是提前停止，
     // 都必须释放，避免锁泄漏。
     await KeepAliveService.acquire();
     try {
+      await _initialized;
       return await _backupPhotosImpl(
         serverId,
         localPaths,
         onPlanReady: onPlanReady,
+        reservedByOthers: reservedByOthers,
       );
     } finally {
+      _reservedLocalPaths.removeAll(newlyReserved);
       await KeepAliveService.release();
     }
   }
@@ -963,6 +1038,7 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
     String serverId,
     List<String> localPaths, {
     void Function()? onPlanReady,
+    Set<String> reservedByOthers = const <String>{},
   }) async {
     var planNotified = false;
     void notifyPlanReady() {
@@ -987,7 +1063,8 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
             t.status == TransferStatus.running ||
             t.status == TransferStatus.pending)
         .map((t) => t.localPath)
-        .toSet();
+        .toSet()
+      ..addAll(reservedByOthers);
 
     // 本次将重新上传的文件，先把它们的历史失败记录从队列移除，避免新批次的
     // pending 任务被上批遗留的失败项压在后面（老记录插在新任务之前，当前批次
@@ -1369,7 +1446,7 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
                   'type=${error.runtimeType} '
                   'err=${_sanitizeError(error, server.password)}');
               _updateTaskComplete(item.taskId, TransferStatus.failed,
-                  errorMessage: error.toString());
+                  errorMessage: transferFailureMessage(error));
               failedCount += 1;
             }
           }
@@ -1420,7 +1497,7 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
                       'guardStop=${guard.shouldStop} type=${e.runtimeType} '
                       'err=${_sanitizeError(e, server.password)}');
                   _updateTaskComplete(item.taskId, TransferStatus.failed,
-                      errorMessage: '重连失败：$e');
+                      errorMessage: transferConnectionFailedMessage);
                   failedCount += 1;
                   continue;
                 }
@@ -1465,7 +1542,7 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
           // 兜底：任何未预见的异常都不允许逃逸成未处理异常，否则整批会既没有
           // 完成也没有失败提示。本批剩余项一并转入可恢复的失败态。
           debugPrint('[backup] 批量上传异常，已停止本批：$e');
-          await failRemaining('本批已中断：$e');
+          await failRemaining(transferBatchInterruptedMessage);
         } finally {
           for (final conn in connections) {
             await _closeQuietly(conn);
@@ -1782,6 +1859,7 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
   /// 服务器只增不减（手机删文件不影响服务器），所以远端是权威；任何网络异常
   /// 都直接放弃、不改记录，避免一次抖动把「已备份」误清空。
   Future<void> reconcileWithServer(String serverId) async {
+    await _initialized;
     final servers = await _storage.getSmbServers();
     SmbConfig? server;
     for (final s in servers) {
@@ -1798,6 +1876,7 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
     // 直接从数据源取一次，避免启动竞态：重装后 recorded 为空，若 provider 还在
     // 异步加载，reconcile 会拿到空列表直接 return，从而识别不出已备份。
     final notifier = _ref.read(syncedPhotosProvider.notifier);
+    await notifier.ready;
     final candidates = <String>{};
     List<MediaItem> photos =
         _ref.read(localPhotosProvider).valueOrNull ?? const <MediaItem>[];
@@ -1823,7 +1902,8 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
       return;
     }
 
-    // 相册名 → 远端文件清单（文件名 → 大小）。仅查非空相册，与备份时一致。
+    // 相册名 → 远端文件清单（文件名 → 大小）。根目录（空串）同样需读取，
+    // 否则根目录下的已同步记录会被误判为远端不存在而清掉。
     // `null` 表示该相册清单读取失败，本轮不可信。
     final albumOf = <String, String>{};
     for (final p in candidates) {
@@ -1831,7 +1911,6 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
     }
     final remoteIndex = <String, Map<String, int>?>{};
     for (final album in albumOf.values.toSet()) {
-      if (album.isEmpty) continue;
       remoteIndex[album] = await _smbService.listFilesWithSize(server, album);
     }
 

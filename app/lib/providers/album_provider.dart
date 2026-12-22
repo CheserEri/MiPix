@@ -67,15 +67,18 @@ class LocalLibraryNotifier extends StateNotifier<AsyncValue<LocalLibrary>> {
   LocalLibraryNotifier(this._ref) : super(const AsyncValue.loading());
 
   final Ref _ref;
+  int _loadVersion = 0;
 
   /// 读取本地相册库。
   ///
   /// 已有数据时保持旧数据静默刷新（不回到 loading），
   /// 避免切页或手动刷新时闪出一次转圈。
   Future<void> load() async {
+    final version = ++_loadVersion;
     if (!state.hasValue) state = const AsyncValue.loading();
     try {
       final access = await _ref.read(localAccessProvider.notifier).ensure();
+      if (!mounted || version != _loadVersion) return;
       if (!access.canRead) {
         state = AsyncValue.data(LocalLibrary(
           access: access,
@@ -89,12 +92,14 @@ class LocalLibraryNotifier extends StateNotifier<AsyncValue<LocalLibrary>> {
       final view = hasAny
           ? await PhotoService.getLocalLibrary()
           : const LocalLibraryView(system: [], mine: [], more: []);
+      if (!mounted || version != _loadVersion) return;
       state = AsyncValue.data(LocalLibrary(
         access: access,
         blank: !hasAny,
         view: view,
       ));
     } catch (e, st) {
+      if (!mounted || version != _loadVersion) return;
       state = AsyncValue.error(e, st);
     }
   }
@@ -116,6 +121,7 @@ class LocalAlbumItemsNotifier extends StateNotifier<AsyncValue<List<MediaItem>>>
 
   int _total = 0;
   bool _loadingMore = false;
+  int _loadVersion = 0;
 
   bool get hasMore => (state.valueOrNull?.length ?? 0) < _total;
 
@@ -123,6 +129,7 @@ class LocalAlbumItemsNotifier extends StateNotifier<AsyncValue<List<MediaItem>>>
 
   /// 重新读取已加载的窗口（首屏一页；已滚过更早内容时保持当前长度）。
   Future<void> load() async {
+    final version = ++_loadVersion;
     if (!state.hasValue) state = const AsyncValue.loading();
     try {
       const pageSize = PhotoService.mediaPageSize;
@@ -136,20 +143,20 @@ class LocalAlbumItemsNotifier extends StateNotifier<AsyncValue<List<MediaItem>>>
         ),
         PhotoService.mediaCountOf(albumId),
       ]);
+      if (!mounted || version != _loadVersion) return;
       _total = results[1] as int;
-      if (!mounted) return;
       state = AsyncValue.data(results[0] as List<MediaItem>);
     } catch (e, st) {
-      if (!mounted) return;
+      if (!mounted || version != _loadVersion) return;
       state = AsyncValue.error(e, st);
     }
   }
 
   /// 追加下一页更早的内容。
   Future<void> loadMore() async {
-    if (_loadingMore || !hasMore) return;
     final current = state.valueOrNull;
-    if (current == null) return;
+    if (_loadingMore || current == null || current.length >= _total) return;
+    final version = _loadVersion;
     _loadingMore = true;
     try {
       const pageSize = PhotoService.mediaPageSize;
@@ -158,7 +165,12 @@ class LocalAlbumItemsNotifier extends StateNotifier<AsyncValue<List<MediaItem>>>
         page: (current.length / pageSize).ceil(),
         pageSize: pageSize,
       );
-      if (!mounted) return;
+      // 期间若发生了整表刷新，旧分页结果直接丢弃，避免覆盖新列表。
+      if (!mounted ||
+          version != _loadVersion ||
+          !identical(state.valueOrNull, current)) {
+        return;
+      }
       if (next.isEmpty) {
         _total = current.length;
         return;

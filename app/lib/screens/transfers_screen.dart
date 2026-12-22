@@ -543,8 +543,9 @@ class _TransferCard extends StatelessWidget {
     final running = task.status == TransferStatus.running;
     final total = task.totalBytes > 0 ? task.totalBytes : 1;
     final progress = task.progress.clamp(0.0, 1.0).toDouble();
-    final error = task.errorMessage?.trim();
-    final hasError = error != null && error.isNotEmpty;
+    final error =
+        normalizeTransferErrorMessage(task.errorMessage).trim();
+    final hasError = error.isNotEmpty;
 
     String? detail;
     if (!running) {
