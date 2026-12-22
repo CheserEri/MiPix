@@ -939,13 +939,21 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
     );
   }
 
-  Future<BackupResult> backupPhotos(String serverId, List<String> localPaths) async {
+  Future<BackupResult> backupPhotos(
+    String serverId,
+    List<String> localPaths, {
+    void Function()? onPlanReady,
+  }) async {
     // 传输批次期间持有保活锁（PARTIAL_WAKE_LOCK + WifiLock），抑制息屏后
     // WiFi 省电导致的 SMB 会话停顿/断开。无论正常完成、异常还是提前停止，
     // 都必须释放，避免锁泄漏。
     await KeepAliveService.acquire();
     try {
-      return await _backupPhotosImpl(serverId, localPaths);
+      return await _backupPhotosImpl(
+        serverId,
+        localPaths,
+        onPlanReady: onPlanReady,
+      );
     } finally {
       await KeepAliveService.release();
     }
@@ -953,8 +961,15 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
 
   Future<BackupResult> _backupPhotosImpl(
     String serverId,
-    List<String> localPaths,
-  ) async {
+    List<String> localPaths, {
+    void Function()? onPlanReady,
+  }) async {
+    var planNotified = false;
+    void notifyPlanReady() {
+      if (planNotified) return;
+      planNotified = true;
+      onPlanReady?.call();
+    }
     final servers = await _storage.getSmbServers();
     final server = servers.firstWhere((s) => s.id == serverId);
     final syncedPhotosNotifier = _ref.read(syncedPhotosProvider.notifier);
@@ -1177,6 +1192,10 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
         ),
     ];
 
+    if (pending.isEmpty) {
+      notifyPlanReady();
+    }
+
     if (pending.isNotEmpty) {
       // 大文件（视频）走「多连接分片并行」，小文件（照片）继续用 worker 池并发。
       // 两者分开调度：大文件靠自身分片提速，小文件靠多文件并发提速，
@@ -1228,6 +1247,7 @@ class TransfersNotifier extends StateNotifier<AsyncValue<List<TransferTask>>> {
           ),
       ]);
       await load();
+      notifyPlanReady();
 
       // 为每个 worker 建立一条独立连接；NAS 限制并发连接数时按实际数量降级。
       // 至少建一条：即使本次全是分片上传的大文件（小文件 worker 池为空），

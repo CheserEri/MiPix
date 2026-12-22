@@ -22,10 +22,21 @@ class TransfersScreen extends ConsumerStatefulWidget {
   ConsumerState<TransfersScreen> createState() => _TransfersScreenState();
 }
 
+/// 「全部备份」当前所处阶段。
+enum _AllBackupStage { idle, counting, preparing, uploading }
+
 class _TransfersScreenState extends ConsumerState<TransfersScreen>
     with AutomaticKeepAliveClientMixin {
-  /// 「全部备份」正在枚举整个媒体库（可能包含尚未加载的更早内容）。
-  bool _preparingAll = false;
+  _AllBackupStage _allBackupStage = _AllBackupStage.idle;
+
+  bool get _preparingAll => _allBackupStage != _AllBackupStage.idle;
+
+  String get _backupButtonLabel => switch (_allBackupStage) {
+        _AllBackupStage.idle => '全部备份',
+        _AllBackupStage.counting => '正在统计',
+        _AllBackupStage.preparing => '正在准备',
+        _AllBackupStage.uploading => '正在备份',
+      };
 
   @override
   bool get wantKeepAlive => true;
@@ -303,10 +314,10 @@ class _TransfersScreenState extends ConsumerState<TransfersScreen>
                 borderRadius: BorderRadius.circular(22),
               ),
               child: _preparingAll
-                  ? const Row(
+                  ? Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        SizedBox(
+                        const SizedBox(
                           width: 16,
                           height: 16,
                           child: CircularProgressIndicator(
@@ -314,10 +325,10 @@ class _TransfersScreenState extends ConsumerState<TransfersScreen>
                             color: Colors.white,
                           ),
                         ),
-                        SizedBox(width: 8),
+                        const SizedBox(width: 8),
                         Text(
-                          '正在统计',
-                          style: TextStyle(
+                          _backupButtonLabel,
+                          style: const TextStyle(
                             fontSize: 15.5,
                             fontWeight: FontWeight.w600,
                             color: Colors.white,
@@ -392,8 +403,8 @@ class _TransfersScreenState extends ConsumerState<TransfersScreen>
   }
 
   Future<void> _backupAll() async {
-    if (_preparingAll) return;
-    setState(() => _preparingAll = true);
+    if (_allBackupStage != _AllBackupStage.idle) return;
+    setState(() => _allBackupStage = _AllBackupStage.counting);
     try {
       final paths = await PhotoService.getAllMediaPaths();
       if (!mounted) return;
@@ -405,7 +416,7 @@ class _TransfersScreenState extends ConsumerState<TransfersScreen>
         );
         return;
       }
-      setState(() => _preparingAll = false);
+      setState(() => _allBackupStage = _AllBackupStage.preparing);
       await _backup(pending);
     } catch (e) {
       debugPrint('[transfers] 读取本地媒体库失败：$e');
@@ -414,7 +425,7 @@ class _TransfersScreenState extends ConsumerState<TransfersScreen>
         const SnackBar(content: Text('读取本地媒体库失败，请稍后重试')),
       );
     } finally {
-      if (mounted) setState(() => _preparingAll = false);
+      if (mounted) setState(() => _allBackupStage = _AllBackupStage.idle);
     }
   }
 
@@ -451,10 +462,25 @@ class _TransfersScreenState extends ConsumerState<TransfersScreen>
       serverId = servers.first.id;
     }
 
-    final result = await ref.read(transfersProvider.notifier).backupPhotos(
-          serverId,
-          paths,
-        );
+    final BackupResult result;
+    try {
+      result = await ref.read(transfersProvider.notifier).backupPhotos(
+            serverId,
+            paths,
+            onPlanReady: () {
+              if (mounted) {
+                setState(() => _allBackupStage = _AllBackupStage.uploading);
+              }
+            },
+          );
+    } catch (e) {
+      debugPrint('[transfers] 备份失败：$e');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('备份失败，请检查 SMB 配置或后端连接')),
+      );
+      return;
+    }
     if (!mounted) return;
     final String message;
     if (result.allAlreadyBackedUp) {
